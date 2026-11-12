@@ -31,12 +31,12 @@ slog-async.workspace = true
 slog-envlogger.workspace = true
 slog-mozlog-json.workspace = true
 slog-scope.workspace = true
-slog-stdlog.workspace = true
 slog-term.workspace = true
 hmac.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
+tracing-log.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 

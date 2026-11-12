@@ -84,7 +84,6 @@ slog-async = "2.8"
 slog-envlogger = "2.2.0"
 slog-mozlog-json = "0.1"
 slog-scope = "4.4"
-slog-stdlog = "4.1"
 slog-term = "2.9"
 temp-env = { version = "0.3", features = ["async_closure"] }
 tokio = "1"
@@ -94,6 +93,7 @@ tracing = { version = "0.1.44", features = [
   "release_max_level_info",
 ] }
 tracing-appender = "0.2"
+tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 utoipa = "6.0.0"
 utoipa-swagger-ui = { version = "10.0.2", features = ["actix-web"] }
