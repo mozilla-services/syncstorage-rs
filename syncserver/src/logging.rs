@@ -16,6 +16,7 @@ use crate::error::ApiResult;
 use slog::{self, Drain};
 use slog_mozlog_json::MozLogJson;
 use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_log::AsLog;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry, filter::LevelFilter, fmt::MakeWriter, layer::Layered, prelude::*,
     registry::LookupSpan,
@@ -166,14 +167,16 @@ fn init_tracing(json: bool) {
         // Only journald has no writer thread.
         #[cfg(any(feature = "last_seen", test))]
         let output = rows::with_row_layer(output, hostname, writer.is_none());
-        let subscriber = tracing_subscriber::registry()
-            .with(env_filter())
-            .with(output);
-        if tracing::subscriber::set_global_default(subscriber).is_ok()
-            && let Some((guard, dropped)) = writer
-        {
-            *TRACING_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
-            let _ = DROPPED_LINES.set(dropped);
+        let filter = env_filter();
+        let max_level = filter.max_level_hint().unwrap_or(LevelFilter::TRACE);
+        let subscriber = tracing_subscriber::registry().with(filter).with(output);
+        if tracing::subscriber::set_global_default(subscriber).is_ok() {
+            if let Some((guard, dropped)) = writer {
+                *TRACING_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+                let _ = DROPPED_LINES.set(dropped);
+            }
+            // `log` crate records, mostly from dependencies, go to the same subscriber.
+            let _ = tracing_log::LogTracer::init_with_filter(max_level.as_log());
         }
     });
 }
@@ -211,7 +214,6 @@ pub fn init_logging(json: bool) -> ApiResult<()> {
     // the global logger during shutdown anyway:
     // https://github.com/slog-rs/slog/issues/169
     slog_scope::set_global_logger(logger).cancel_reset();
-    slog_stdlog::init().ok();
     Ok(())
 }
 
@@ -684,5 +686,28 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn test_log_records_reach_mozlog_without_metadata_fields() {
+        use tracing_log::log::{self, Log};
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(json_subscriber("info", &capture), || {
+            tracing_log::LogTracer::new().log(
+                &log::Record::builder()
+                    .args(format_args!("from {}", "log"))
+                    .level(log::Level::Warn)
+                    .target("some_crate::module")
+                    .module_path_static(Some("some_crate::module"))
+                    .file_static(Some("module.rs"))
+                    .line(Some(7))
+                    .build(),
+            );
+        });
+        let lines = capture.json();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["Severity"], 4);
+        assert_eq!(lines[0]["Fields"], serde_json::json!({"msg": "from log"}));
     }
 }
