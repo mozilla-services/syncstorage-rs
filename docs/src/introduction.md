@@ -469,7 +469,10 @@ This will walk you through the steps to connect this project to your local copy 
 
 ### RUST_LOG
 
-We use [env_logger](https://crates.io/crates/env_logger): set the `RUST_LOG` env var.
+Logging uses [tracing](https://crates.io/crates/tracing): set the `RUST_LOG` env var to
+[env_logger](https://crates.io/crates/env_logger) style directives, e.g.
+`RUST_LOG=warn,syncserver=debug`. Only errors are logged when it is unset. A `/regex` message
+filter after the directives is ignored.
 
 The logging of non-Spanner SQL queries is supported in non-optimized builds via `RUST_LOG=syncserver=debug`.
 
