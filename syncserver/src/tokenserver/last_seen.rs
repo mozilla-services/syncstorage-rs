@@ -116,7 +116,7 @@ impl Collector {
                 }
                 error!(
                     "Last-seen collector closed; dropping observation";
-                    "uid" => fxa_uid,
+                    "fxa_uid" => fxa_uid,
                     "client_id" => client_id,
                     "last_seen" => seen.to_rfc3339(),
                 );
@@ -155,7 +155,7 @@ impl Collector {
                 metrics.incr_with_tag(METRIC_DROPPED, "reason", "buffer_full");
                 error!(
                     "Last-seen buffer full; dropping observation";
-                    "uid" => fxa_uid,
+                    "fxa_uid" => fxa_uid,
                     "client_id" => client_id,
                     "last_seen" => seen.to_rfc3339(),
                 );
@@ -623,7 +623,7 @@ fn write_rows(log: &slog::Logger, batch: RowLogBatch) {
                 slog::error!(
                     log,
                     "Last-seen upload failed; dropping observation";
-                    "uid" => uid,
+                    "fxa_uid" => uid,
                     "client_id" => client_id,
                     "last_seen" => seen.to_rfc3339(),
                     "reason" => reason,
@@ -635,7 +635,7 @@ fn write_rows(log: &slog::Logger, batch: RowLogBatch) {
                 slog::error!(
                     log,
                     "Last-seen shutdown deadline reached; dropping observation";
-                    "uid" => uid,
+                    "fxa_uid" => uid,
                     "client_id" => client_id,
                     "last_seen" => seen.to_rfc3339(),
                 );
@@ -1113,7 +1113,7 @@ mod tests {
             .map(|seen| {
                 format!(
                     "Last-seen buffer full; dropping observation \
-                     last_seen={} client_id=client uid=new",
+                     last_seen={} client_id=client fxa_uid=new",
                     seen.to_rfc3339()
                 )
             })
@@ -1305,7 +1305,7 @@ mod tests {
             .map(|uid| {
                 format!(
                     "Last-seen upload failed; dropping observation \
-                     reason=retries exhausted last_seen={} client_id=client uid={uid}",
+                     reason=retries exhausted last_seen={} client_id=client fxa_uid={uid}",
                     seen.to_rfc3339()
                 )
             })
@@ -1598,7 +1598,7 @@ mod tests {
         let line = |uid: &str| {
             format!(
                 "Last-seen collector closed; dropping observation \
-                 last_seen={} client_id=client uid={uid}",
+                 last_seen={} client_id=client fxa_uid={uid}",
                 late.to_rfc3339()
             )
         };
@@ -1857,16 +1857,16 @@ mod tests {
         // The record after close is logged too (exercise 2).
         assert_eq!(other_logs.len(), 1);
         assert!(other_logs[0].starts_with("Last-seen collector closed; dropping observation"));
-        assert!(other_logs[0].contains("uid=late0"));
+        assert!(other_logs[0].contains("fxa_uid=late0"));
         assert!(
             deadline_logs
                 .iter()
-                .any(|line| line.contains("uid=flight0"))
+                .any(|line| line.contains("fxa_uid=flight0"))
         );
         assert!(
             deadline_logs
                 .iter()
-                .any(|line| line.contains("uid=buffered0"))
+                .any(|line| line.contains("fxa_uid=buffered0"))
         );
         // One event for the whole shutdown, and one for the first record after close.
         assert_eq!(events.len(), 2);
