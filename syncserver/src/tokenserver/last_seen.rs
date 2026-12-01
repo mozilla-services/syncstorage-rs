@@ -35,9 +35,13 @@ pub const BUFFER_CAPACITY: usize = 5_000;
 
 const BIGQUERY_ENDPOINT: &str = "https://bigquery.googleapis.com";
 const INSERT_DATA_SCOPE: &str = "https://www.googleapis.com/auth/bigquery.insertdata";
-const MAX_ATTEMPTS: usize = 3;
+/// With the default delays, the retries outlast a fast-failing outage of less than 11 seconds.
+const MAX_ATTEMPTS: usize = 5;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Delay before the first retry; the delay doubles before each later retry.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Maximum delay before one retry: the default delays are 1, 2, 4 and 4 seconds.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(4);
 
 /// Time since the previous flush, after which a nonempty buffer is due for flushing.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
@@ -253,6 +257,11 @@ struct ErrorBody {
 /// BigQuery rate and quota errors that make an HTTP 403 retryable.
 const RETRYABLE_403_REASONS: [&str; 2] = ["rateLimitExceeded", "quotaExceeded"];
 
+/// Returns the delay before the 1-based `retry`: `base` doubled per earlier retry, capped.
+fn backoff_delay(base: Duration, retry: usize) -> Duration {
+    (base * 2u32.pow(retry as u32 - 1)).min(MAX_RETRY_DELAY)
+}
+
 pub struct Uploader {
     http: reqwest::Client,
     credentials: Credentials,
@@ -331,7 +340,7 @@ impl Uploader {
 
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
-                tokio::time::sleep(self.retry_delay).await;
+                tokio::time::sleep(backoff_delay(self.retry_delay, attempt - 1)).await;
             }
 
             match self.insert_all(&pending).await {
@@ -1311,6 +1320,37 @@ mod tests {
             })
             .collect();
         assert_eq!(logs, expected);
+    }
+
+    #[test]
+    fn test_retry_delays_back_off_exponentially_up_to_a_cap() {
+        let delays: Vec<_> = (1..MAX_ATTEMPTS)
+            .map(|retry| backoff_delay(RETRY_DELAY, retry))
+            .collect();
+        let secs = Duration::from_secs;
+        assert_eq!(delays, [secs(1), secs(2), secs(4), secs(4)]);
+        assert!(delays.iter().sum::<Duration>() > secs(8));
+    }
+
+    #[tokio::test]
+    async fn test_upload_succeeds_on_the_fifth_attempt() {
+        use httptest::{Expectation, cycle, matchers::*, responders::*};
+        let server = httptest::Server::run();
+        // Zero delays here; at the default delays, the attempts start at 0, 1, 3, 7 and 11 s.
+        server.expect(
+            Expectation::matching(request::method_path("POST", INSERT_ALL_PATH))
+                .times(5)
+                .respond_with(cycle![
+                    status_code(503),
+                    status_code(503),
+                    status_code(503),
+                    status_code(503),
+                    status_code(200).body("{}"),
+                ]),
+        );
+
+        let dropped = uploader(&server).upload(rows(&["a"], Utc::now())).await;
+        assert!(dropped.is_empty(), "{dropped:?}");
     }
 
     fn upload_capturing_events(
