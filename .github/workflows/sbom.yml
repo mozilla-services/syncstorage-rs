@@ -33,7 +33,7 @@ jobs:
 
   sbom:
     needs: sbom-name
-    uses: mozilla/ssdlc-actions/.github/workflows/ssdlc-sbom.yml@5456c9f9c5dd9c5bde239bc39cff36d1b3995bf1
+    uses: mozilla/ssdlc-actions/.github/workflows/ssdlc-sbom.yml@474fe947e3c14267272d449c41190d6d515c0aff
     with:
       sbom_name: ${{ needs.sbom-name.outputs.value }}
     permissions:
