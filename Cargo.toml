@@ -23,7 +23,7 @@ members = [
 default-members = ["syncserver"]
 
 [workspace.package]
-version = "0.25.1"
+version = "0.25.2"
 authors = [
   "Mozilla Sync Backend Engineering <sync-backend@mozilla.com>",
 ]
@@ -58,7 +58,7 @@ hostname = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 http = "1.4"
-jsonwebtoken = { version = "11.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 lazy_static = "1.5"
 log = { version = "0.4", features = [
     "max_level_debug",
