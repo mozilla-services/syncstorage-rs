@@ -46,7 +46,8 @@ lazy_static! {
     static ref SERVER_LIMITS: Arc<ServerLimits> = Arc::new(ServerLimits::default());
     static ref SECRETS: Arc<Secrets> =
         Arc::new(Secrets::new("foo").expect("Could not get Secrets in server/test.rs"));
-    static ref RAND_UID: u32 = rand::random_range(0..10000);
+    // Spanner commits test writes and keys users by fxa_uid, so a narrow range collides
+    static ref RAND_UID: u64 = rand::random();
 }
 
 const TEST_HOST: &str = "localhost";

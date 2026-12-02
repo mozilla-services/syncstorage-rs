@@ -49,8 +49,10 @@ const MYSQL_UID_REGEX: &str = r"[0-9]{1,10}";
 const SYNC_VERSION_PATH: &str = "1.5";
 
 /// Four segments deliberately. A three segment path such as
-/// `/1.0/users/{fxa_uid}` would be matched by `/1.0/{application}/{version}`
-pub const FXA_DELETE_DATA_PATH: &str = r"/1.0/users/{fxa_uid:[A-Za-z0-9_-]{1,64}}/storage";
+/// `/1.0/users/{fxa_uid}` would be matched by `/1.0/{application}/{version}`.
+/// `fxa_uid` mirrors FxA's own uid validator: exactly 32 hex characters
+/// (fxa-auth-server `lib/routes/validators.js`).
+pub const FXA_DELETE_DATA_PATH: &str = r"/1.0/users/{fxa_uid:[0-9a-fA-F]{32}}/storage";
 
 #[cfg(test)]
 mod test;
@@ -815,12 +817,7 @@ fn spawn_metric_periodic_reporter<T: GetPoolStatus + Send + 'static>(
     blocking_threadpool: Arc<BlockingThreadpool>,
     include_hostname_tag: bool,
 ) -> Result<(), DbError> {
-    let hostname = include_hostname_tag.then(|| {
-        hostname::get()
-            .expect("Couldn't get hostname")
-            .into_string()
-            .expect("Couldn't get hostname")
-    });
+    let hostname = include_hostname_tag.then(crate::logging::hostname);
 
     tokio::spawn(async move {
         let send_gauge_with_maybe_hostname = |key, value| {
@@ -853,6 +850,10 @@ fn spawn_metric_periodic_reporter<T: GetPoolStatus + Send + 'static>(
             send_gauge_with_maybe_hostname("blocking_threadpool.queued", queued_tasks);
             send_gauge_with_maybe_hostname("blocking_threadpool.active", active_threads);
             send_gauge_with_maybe_hostname("blocking_threadpool.max_idle", max_idle_threads);
+            send_gauge_with_maybe_hostname(
+                "logging.dropped_lines",
+                crate::logging::dropped_lines(),
+            );
 
             time::sleep(interval).await;
         }

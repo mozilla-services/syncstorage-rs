@@ -23,7 +23,7 @@ members = [
 default-members = ["syncserver"]
 
 [workspace.package]
-version = "0.25.1"
+version = "0.25.2"
 authors = [
   "Mozilla Sync Backend Engineering <sync-backend@mozilla.com>",
 ]
@@ -58,7 +58,7 @@ hostname = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 http = "1.4"
-jsonwebtoken = { version = "11.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 lazy_static = "1.5"
 log = { version = "0.4", features = [
     "max_level_debug",
@@ -89,6 +89,12 @@ slog-term = "2.9"
 temp-env = { version = "0.3", features = ["async_closure"] }
 tokio = "1"
 thiserror = "2.0.18"
+tracing = { version = "0.1.44", features = [
+  "max_level_trace",
+  "release_max_level_info",
+] }
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 utoipa = "6.0.0"
 utoipa-swagger-ui = { version = "10.0.2", features = ["actix-web"] }
 uuid = { version = "1.23", features = ["serde", "v4"] }
