@@ -58,6 +58,13 @@ pub trait DbPool: Sync + Send + Debug + GetPoolStatus {
 
     async fn get(&self) -> Result<Box<dyn Db<Error = Self::Error>>, Self::Error>;
 
+    /// Return the id of the collection `name` for a payload offload upload,
+    /// which needs the id before the BSO transaction opens.
+    ///
+    /// The Spanner pool creates a missing collection. Payload offload runs
+    /// only on Spanner, so the other pools only look the id up.
+    async fn resolve_collection_id(&self, name: &str) -> Result<i32, Self::Error>;
+
     fn validate_batch_id(&self, params: params::ValidateBatchId) -> Result<(), Self::Error>;
 
     fn box_clone(&self) -> Box<dyn DbPool<Error = Self::Error>>;
