@@ -56,7 +56,7 @@ syncstorage.enable_quota = 0
 # Request/batch limits. Defaults shown in docs/src/config.md (Syncstorage
 # Limits). `max_total_records` is also used to cap MySQL `get_bsos` result
 # sizes; see issues #298/#333.
-syncstorage.limits.max_total_records = 9984
+syncstorage.limits.max_total_records = 7984
 
 # -----------------------------------------------------------------------------
 # Tokenserver (node assignment + FxA OAuth verification)
@@ -74,8 +74,8 @@ tokenserver.database_url = "mysql://sample_user:sample_password@localhost/tokens
 # build set this to "mysql". Default: "spanner". Valid: "mysql"/"postgres"/"spanner".
 tokenserver.node_type = "mysql"
 
-# Run the tokenserver DB migrations on startup. Default: false.
-# tokenserver.run_migrations = true
+# Run the tokenserver DB migrations on startup. Default: true.
+# tokenserver.run_migrations = false
 
 # FxA environment used to verify OAuth tokens. The defaults below point at the
 # FxA *stage* environment; point them at production for a real deployment
@@ -87,6 +87,15 @@ tokenserver.fxa_oauth_server_url = "https://oauth.stage.mozaws.net"
 # REQUIRED for real deployments. Secret used to hash users' metrics UIDs so
 # they stay anonymous. Default: "secret" (fine for local dev only).
 tokenserver.fxa_metrics_hash_secret = "INSERT_SECRET_KEY_HERE"
+
+# -----------------------------------------------------------------------------
+# FxA-triggered syncstorage data deletion (optional; disabled by default)
+# -----------------------------------------------------------------------------
+# Exposes DELETE /1.0/users/{fxa_uid}/storage so the FxA Auth Server can clear a
+# user's sync data.
+# tokenserver.fxa_delete_data_enabled = true
+# tokenserver.fxa_admin_issuer = "https://accounts.firefox.com"
+# tokenserver.fxa_delete_data_request_timeout = 30
 
 # -----------------------------------------------------------------------------
 # CORS (optional; sensible defaults applied when unset)

@@ -2,6 +2,8 @@
 pub mod extractors;
 #[allow(clippy::result_large_err)]
 pub mod handlers;
+#[cfg(any(feature = "last_seen", test))]
+pub mod last_seen;
 pub mod logging;
 
 use actix_web::{HttpMessage, HttpRequest, dev::RequestHead, http::header::USER_AGENT};
@@ -13,14 +15,17 @@ use serde::{
 use syncserver_common::{BlockingThreadpool, Metrics};
 #[cfg(not(feature = "py_verifier"))]
 use tokenserver_auth::JWTVerifierImpl;
-use tokenserver_auth::{SETVerifierImpl, VerifyToken, oauth};
+use tokenserver_auth::{FxaAdminAssertionVerifier, SETVerifierImpl, VerifyToken, oauth};
 use tokenserver_common::NodeType;
 use tokenserver_db::{DbPool, pool_from_settings};
 use tokenserver_settings::Settings;
 
-use crate::{error::ApiError, server::user_agent};
+use crate::{
+    error::{ApiError, ApiErrorKind},
+    server::user_agent,
+};
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -35,7 +40,23 @@ pub struct ServerState {
     pub set_verifiers: Vec<SETVerifierImpl>,
     pub fxa_webhook_enabled: bool,
     pub fxa_webhook_metrics_only: bool,
+    pub fxa_delete_data_enabled: bool,
+    /// Verifiers for FxA-signed tokenserver-admin assertions, one per
+    /// configured JWK. Mirrors `set_verifiers`: `jsonwebtoken` does not match
+    /// `kid`, so every key is tried.
+    ///
+    /// Family-level — they validate `typ`, `aud`, `iss`, `exp` and `jti`.
+    /// Which operation an assertion authorizes is its `scope`, checked by the
+    /// endpoint's extractor.
+    pub admin_assertion_verifiers: Vec<FxaAdminAssertionVerifier>,
+    /// Client used to ask a storage node to delete a user's data. Built once so
+    /// all workers share one connection pool: `reqwest::Client` is internally
+    /// `Arc`, so the derived `Clone` does not duplicate it.
+    pub storage_client: reqwest::Client,
     pub allow_new_users: bool,
+    /// Records account last-seen when enabled.
+    #[cfg(feature = "last_seen")]
+    pub last_seen: Option<Arc<last_seen::Collector>>,
 }
 
 impl ServerState {
@@ -97,6 +118,36 @@ impl ServerState {
             verifiers
         };
 
+        // `rustls` has to be requested explicitly: the workspace `reqwest` is
+        // `default-features = false`, so otherwise no TLS backend is active and
+        // every https storage node would fail to connect.
+        let storage_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(
+                settings.fxa_delete_data_request_timeout,
+            ))
+            .use_rustls_tls()
+            .build()
+            .map_err(|e| ApiErrorKind::Internal(format!("failed to build storage client: {e}")))?;
+
+        let admin_assertion_verifiers = {
+            let mut verifiers = Vec::with_capacity(2);
+            if let Some(issuer) = &settings.fxa_admin_issuer {
+                for jwk in [
+                    &settings.fxa_oauth_primary_jwk,
+                    &settings.fxa_oauth_secondary_jwk,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    verifiers.push(
+                        FxaAdminAssertionVerifier::new(jwk, &settings.fxa_admin_audience, issuer)
+                            .expect("Invalid JWK for admin assertion verification"),
+                    );
+                }
+            }
+            verifiers
+        };
+
         let use_test_transactions = false;
 
         let db_pool = pool_from_settings(settings, &Metrics::from(&metrics), use_test_transactions)
@@ -113,7 +164,12 @@ impl ServerState {
             set_verifiers,
             fxa_webhook_enabled: settings.fxa_webhook_enabled,
             fxa_webhook_metrics_only: settings.fxa_webhook_metrics_only,
+            fxa_delete_data_enabled: settings.fxa_delete_data_enabled,
+            admin_assertion_verifiers,
+            storage_client,
             allow_new_users: settings.allow_new_users,
+            #[cfg(feature = "last_seen")]
+            last_seen: None,
         })
     }
 

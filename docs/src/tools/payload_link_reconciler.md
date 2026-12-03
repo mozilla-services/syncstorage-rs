@@ -266,8 +266,7 @@ modes* below.
 deploy as a K8s Deployment without `RUN_BUDGET_SECONDS` to run
 long-running. The cronjob template is
 `sync/k8s/sync/templates/payload-reconciler-cronjob.yaml` in
-webservices-infra, gated on `payloadReconciler.enabled`. Note it lives in
-the `sync` chart rather than `sync-jobs`.
+webservices-infra, gated on `payloadReconciler.enabled`.
 
 Four settings in that manifest are load bearing, and changing any of them
 breaks an assumption the script relies on:
@@ -343,7 +342,7 @@ emulators:
 | `payload-link-publisher` | Python publisher (default) | polls change stream → publishes to Pub/Sub |
 | `payload-reconciler` | primary image, entrypoint override | drains Pub/Sub → patches/deletes GCS objects |
 | `syncserver` | primary image | offload enabled for all `test_storage.py` collections |
-| `e2e-tests` | primary image | runs `pytest tools/integration_tests/ tools/tokenserver/` |
+| `e2e-tests` | primary image | runs `pytest tools/integration_tests/` |
 
 Two publisher variants:
 
@@ -422,10 +421,12 @@ operations report latency, each tagged with a `result`.
 | `storage.gcs.payload.size` | histogram | `op` | Distribution of individual payload sizes, in bytes |
 | `storage.gcs.payload.upload.bytes` | counter | none | Bytes written, for throughput |
 | `storage.gcs.payload.download.bytes` | counter | none | Bytes read back |
+| `storage.gcs.payload.download.committed` | counter | `committed` | One per completed GCS object read, tagged `true`, `false`, or `unknown` for missing or unrecognized metadata |
 | `storage.gcs.payload.cleanup` | counter | `handler`, `result`, `reason` | Outcome of the compensating delete |
 
-Statsd timers carry their own count, so there is no separate counter for
-the number of uploads or downloads.
+Statsd timers carry their own count, so there is no separate counter for the
+number of uploads or downloads. The commit status counter uses metadata from
+the same download response.
 
 `storage.gcs.payload.batch` is not the sum of the per-object timings. A
 request works on up to `gcs_payload_max_concurrency` objects at once, so

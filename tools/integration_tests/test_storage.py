@@ -41,6 +41,10 @@ WEAVE_SIZE_LIMIT_EXCEEDED = 17  # Size limit exceeded
 
 BATCH_MAX_IDS = 100
 
+# Required to delete an entire collection when the server enables
+# require_collection_delete_confirmation; ignored otherwise.
+CONFIRM_DELETE = {"X-Confirm-Delete": "1"}
+
 
 def get_limit_config(limit):
     """Get a default value for the named size limit.
@@ -180,7 +184,7 @@ def test_get_collection_only(st_ctx):
     # Returns only ids for objects in the collection that have been last
     # modified after the timestamp given.
 
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
 
     bso = {"id": "128", "payload": "x"}
     res = retry_put_json(app, root + "/storage/xxx_col2/128", bso)
@@ -205,7 +209,7 @@ def test_get_collection_only(st_ctx):
     # Returns only ids for objects in the collection that have been last
     # modified before the timestamp given.
 
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
 
     bso = {"id": "128", "payload": "x"}
     res = retry_put_json(app, root + "/storage/xxx_col2/128", bso)
@@ -243,7 +247,7 @@ def test_get_collection_only(st_ctx):
 
     # "limit"
     # Sets the maximum number of ids that will be returned
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
 
     bsos = []
     for i in range(10):
@@ -340,7 +344,7 @@ def test_get_collection_only(st_ctx):
     #   'newest': Orders by timestamp number (newest first)
     #   'oldest': Orders by timestamp number (oldest first)
     #   'index':  Orders by the sortindex descending (highest weight first)
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
 
     for index, sortindex in (("00", -1), ("01", 34), ("02", 12)):
         bso = {"id": index, "payload": "x", "sortindex": sortindex}
@@ -539,7 +543,7 @@ def test_set_collection_input_formats(st_ctx):
     items = app.get(root + "/storage/xxx_col2").json
     assert len(items) == 2
     # If we send an unknown content type, we get an error.
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
     body = json_dumps(bsos)
     retry_post(
         app,
@@ -566,7 +570,7 @@ def test_set_item_input_formats(st_ctx):
     item = app.get(root + "/storage/xxx_col2/TEST").json
     assert item["payload"] == _PLD
     # If we send json with some other content type, it should fail
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
     app.put(
         root + "/storage/xxx_col2/TEST",
         body,
@@ -652,7 +656,7 @@ def test_delete_collection_items(st_ctx):
     assert len(res.json) == 3
 
     # deleting all items
-    retry_delete(app, root + "/storage/xxx_col2")
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
     items = app.get(root + "/storage/xxx_col2").json
     assert len(items) == 0
 
@@ -713,7 +717,7 @@ def test_delete_storage(st_ctx):
     retry_delete(app, root + "/storage")
     items = app.get(root + "/storage/xxx_col2").json
     assert len(items) == 0
-    retry_delete(app, root + "/storage/xxx_col2", status=200)
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE, status=200)
     assert len(items) == 0
 
 
@@ -1286,6 +1290,20 @@ def test_that_batch_deletes_are_limited_to_max_number_of_ids(st_ctx):
     retry_delete(app, root + "/storage/xxx_col2?ids=" + ids, status=400)
 
 
+def test_that_delete_with_empty_ids_rejected(st_ctx):
+    """Test that an empty "ids" value is a 400."""
+    app = st_ctx["app"]
+    root = st_ctx["root"]
+    bso = {"id": "01", "payload": "testing"}
+    retry_put_json(app, root + "/storage/xxx_col2/01", bso)
+
+    for query in ("ids=", "ids=%20", "ids=,"):
+        retry_delete(app, root + "/storage/xxx_col2?" + query, status=400)
+
+    res = app.get(root + "/storage/xxx_col2")
+    assert len(res.json) == 1
+
+
 def test_that_expired_items_can_be_overwritten_via_PUT(st_ctx):
     """Test that expired items can be overwritten via PUT."""
     app = st_ctx["app"]
@@ -1338,6 +1356,28 @@ def test_if_modified_since_on_info_views(st_ctx):
     headers = {"X-If-Modified-Since": str(ts2)}
     for view in INFO_VIEWS:
         app.get(root + view, headers=headers, status=304)
+
+
+def test_delete_collection_updates_info_collections(st_ctx):
+    """Test that deleting a collection moves the info/collections timestamp."""
+    app = st_ctx["app"]
+    root = st_ctx["root"]
+    bsos = [{"id": str(i).zfill(2), "payload": "xxx"} for i in range(3)]
+    retry_post_json(app, root + "/storage/xxx_col1", bsos)
+    retry_post_json(app, root + "/storage/xxx_col2", bsos)
+    r = app.get(root + "/info/collections")
+    ts1 = float(r.headers["X-Last-Modified"])
+    # Timestamps have 10ms resolution, so make sure the delete lands later.
+    time.sleep(0.02)
+    # Delete the collection that was written last.
+    retry_delete(app, root + "/storage/xxx_col2", headers=CONFIRM_DELETE)
+    # The previous timestamp must now read the updated list, not a 304.
+    headers = {"X-If-Modified-Since": str(ts1)}
+    r = app.get(root + "/info/collections", headers=headers, status=200)
+    assert sorted(r.json) == ["xxx_col1"]
+    assert float(r.headers["X-Last-Modified"]) > ts1
+    headers = {"X-If-Unmodified-Since": str(ts1)}
+    app.get(root + "/info/collections", headers=headers, status=412)
 
 
 def test_that_x_last_modified_is_sent_for_all_get_requests(st_ctx):
@@ -1418,6 +1458,38 @@ def test_bulk_update_of_ttls_without_sending_data(st_ctx):
     assert items["06"]["payload"] == ""
     # All items created or modified by the request should get their
     # timestamps update.  Just bumping the ttl should not bump timestamp.
+    assert items["03"]["modified"] == ts2
+    assert items["04"]["modified"] == ts1
+    assert items["05"]["modified"] == ts2
+    assert items["06"]["modified"] == ts2
+
+
+def test_batch_update_of_ttls_without_sending_data(st_ctx):
+    """TTL-only batch updates preserve modified; sortindex changes advance it."""
+    app = st_ctx["app"]
+    root = st_ctx["root"]
+    endpoint = root + "/storage/xxx_col2"
+    bsos = [{"id": str(i).zfill(2), "payload": "x", "ttl": 60} for i in range(5)]
+    r = retry_post_json(app, endpoint, bsos)
+    ts1 = float(r.headers["X-Last-Modified"])
+    time.sleep(0.2)
+    bsos = [{"id": str(i).zfill(2), "ttl": 120} for i in range(3, 7)]
+    bsos[0]["sortindex"] = 2
+    r = retry_post_json(app, endpoint + "?batch=true", bsos)
+    assert len(r.json["success"]) == 4
+    batch = r.json["batch"]
+    r = retry_post_json(app, endpoint + f"?batch={batch}&commit=true", [])
+    ts2 = float(r.headers["X-Last-Modified"])
+    assert ts2 > ts1
+    items = app.get(endpoint + "?full=1").json
+    items = {item["id"]: item for item in items}
+    assert sorted(items.keys()) == ["00", "01", "02", "03", "04", "05", "06"]
+    assert items["03"]["payload"] == "x"
+    assert items["03"]["sortindex"] == 2
+    assert items["04"]["payload"] == "x"
+    assert items["05"]["payload"] == ""
+    assert items["06"]["payload"] == ""
+    # Just bumping the ttl should not bump timestamp, as in a non-batch write.
     assert items["03"]["modified"] == ts2
     assert items["04"]["modified"] == ts1
     assert items["05"]["modified"] == ts2

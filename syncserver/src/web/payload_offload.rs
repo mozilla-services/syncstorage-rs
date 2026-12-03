@@ -11,7 +11,7 @@
 //! resolved by downloading from GCS after the database transaction commits,
 //! and `payload_link` is cleared before the response is rendered.
 //!
-//! Object names are formatted as `{gcs_payload_prefix}/{fxa_uid}/{uuid}`.
+//! Object names are formatted as `{gcs_payload_prefix}/{fxa_uid}/{collection_id}/{uuid}`.
 //!
 //! Objects are written with the custom metadata `committed=false` and a
 //! `customTime` set to upload time; a later step flips `committed` to `true`
@@ -37,6 +37,7 @@ use crate::{
 const COMMITTED_METADATA_KEY: &str = "committed";
 
 /// Custom metadata keys
+const COLLECTION_ID_METADATA_KEY: &str = "collection_id";
 const BSO_ID_METADATA_KEY: &str = "bso_id";
 const FXA_KID_METADATA_KEY: &str = "fxa_kid";
 /// Byte length of the payload as received
@@ -73,6 +74,12 @@ const DOWNLOAD_METRIC: &str = "storage.gcs.payload.download";
 /// Payload bytes read back from GCS. See [`UPLOAD_BYTES_METRIC`].
 const DOWNLOAD_BYTES_METRIC: &str = "storage.gcs.payload.download.bytes";
 
+/// Counts GCS object reads by the `committed` tag. `true` means the reconciler
+/// finalized the object. `false` means the database row is committed but the
+/// reconciler has yet to finalize the object and may have missed it. `unknown`
+/// means the object's `committed` metadata is missing or unrecognized.
+const DOWNLOAD_COMMITTED_METRIC: &str = "storage.gcs.payload.download.committed";
+
 /// Timing for the compensating delete, so all three GCS operations report
 /// latency rather than just upload and download. [`CLEANUP_METRIC`] already
 /// counts the outcomes; this says how long they took. It runs while a write
@@ -94,15 +101,23 @@ pub const OP_DOWNLOAD: &str = "download";
 /// spans the whole set, can measure it.
 const BATCH_METRIC: &str = "storage.gcs.payload.batch";
 
-/// Return the GCS bucket name if `collection` is opted into payload off-load
-/// and a bucket is configured. `None` disables off-load for this request.
-pub fn offload_bucket<'a>(state: &'a ServerState, collection: &str) -> Option<&'a str> {
-    let bucket = state.gcs_payload_bucket.as_deref()?;
+#[derive(Clone, Copy)]
+pub struct OffloadBucket<'a> {
+    name: &'a str,
+    prefix: &'a str,
+}
+
+/// Return the configured GCS bucket and prefix for collections opted into payload offload.
+pub fn offload_bucket<'a>(state: &'a ServerState, collection: &str) -> Option<OffloadBucket<'a>> {
+    let name = state.gcs_payload_bucket.as_deref()?;
     state
         .gcs_payload_offload_collections
         .iter()
         .any(|c| c == collection)
-        .then_some(bucket)
+        .then_some(OffloadBucket {
+            name,
+            prefix: state.gcs_payload_prefix.as_str(),
+        })
 }
 
 /// Build a GCS client honoring the `endpoint` override. When the override is
@@ -125,21 +140,28 @@ pub async fn build_client(endpoint: Option<&str>) -> Result<Storage, ApiError> {
         .map_err(|e| ApiErrorKind::Internal(format!("GCS builder error: {e}")).into())
 }
 
-/// Upload `payload` to `bucket` under the key `{prefix}/{fxa_uid}/{uuid}` and
-/// return the resulting `gs://` URL.
+/// Upload `payload` to the bucket under the key `{prefix}/{fxa_uid}/{collection_id}/{uuid}`
+/// and return the resulting `gs://` URL.
 ///
 /// The object is written with a `customTime` of the upload moment and custom metadata:
-/// `committed=false`, plus the fields `bso_id`, `fxa_kid`, `original_size`, and `format_version`.
+/// `committed=false`, plus the fields `collection_id`, `bso_id`, `fxa_kid`, `original_size`, and
+/// `format_version`.
 pub async fn upload_payload(
     client: &Storage,
-    bucket: &str,
-    prefix: &str,
+    bucket: OffloadBucket<'_>,
     user_id: &UserIdentifier,
+    collection_id: i32,
     bso_id: &str,
     payload: String,
     metrics: &Metrics,
 ) -> Result<String, ApiError> {
-    let object_name = format!("{}/{}/{}", prefix, user_id.fxa_uid, Uuid::new_v4().simple());
+    let object_name = format!(
+        "{}/{}/{}/{}",
+        bucket.prefix,
+        user_id.fxa_uid,
+        collection_id,
+        Uuid::new_v4().simple()
+    );
 
     // Capture the length here. The `payload` value moves into the upload call below.
     let original_size = payload.len();
@@ -150,9 +172,13 @@ pub async fn upload_payload(
 
     let started = Instant::now();
     let result = client
-        .write_object(bucket_path(bucket), object_name.clone(), payload)
+        .write_object(bucket_path(bucket.name), object_name.clone(), payload)
         .set_metadata([
             (COMMITTED_METADATA_KEY.to_string(), "false".to_string()),
+            (
+                COLLECTION_ID_METADATA_KEY.to_string(),
+                collection_id.to_string(),
+            ),
             (BSO_ID_METADATA_KEY.to_string(), bso_id.to_owned()),
             (FXA_KID_METADATA_KEY.to_string(), user_id.fxa_kid.clone()),
             (
@@ -175,7 +201,7 @@ pub async fn upload_payload(
     metrics.count(UPLOAD_BYTES_METRIC, original_size as i64);
     record_size(metrics, OP_UPLOAD, original_size);
 
-    Ok(format!("gs://{bucket}/{object_name}"))
+    Ok(format!("gs://{}/{object_name}", bucket.name))
 }
 
 /// Record one payload's size against [`SIZE_METRIC`].
@@ -233,10 +259,11 @@ pub async fn download_payload(
     // `read_object` is where a large payload actually spends its time, so
     // stopping at `send()` would measure almost nothing.
     let started = Instant::now();
-    let bytes = read_object(client, bucket, object).await;
-    record_op(metrics, DOWNLOAD_METRIC, started.elapsed(), bytes.is_ok());
+    let result = read_object(client, bucket, object).await;
+    record_op(metrics, DOWNLOAD_METRIC, started.elapsed(), result.is_ok());
 
-    let bytes = bytes?;
+    let (bytes, committed) = result?;
+    metrics.incr_with_tag(DOWNLOAD_COMMITTED_METRIC, COMMITTED_METADATA_KEY, committed);
     metrics.count(DOWNLOAD_BYTES_METRIC, bytes.len() as i64);
     record_size(metrics, OP_DOWNLOAD, bytes.len());
 
@@ -244,8 +271,12 @@ pub async fn download_payload(
         .map_err(|e| ApiErrorKind::Internal(format!("invalid utf-8 in GCS payload: {e}")).into())
 }
 
-/// Read an object's bytes, draining the response stream.
-async fn read_object(client: &Storage, bucket: &str, object: &str) -> Result<Vec<u8>, ApiError> {
+/// Read an object's bytes and commit status.
+async fn read_object(
+    client: &Storage,
+    bucket: &str,
+    object: &str,
+) -> Result<(Vec<u8>, &'static str), ApiError> {
     let mut response = client
         .read_object(bucket_path(bucket), object.to_string())
         .send()
@@ -255,7 +286,17 @@ async fn read_object(client: &Storage, bucket: &str, object: &str) -> Result<Vec
     while let Some(chunk) = response.next().await.transpose()? {
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    let object = response.object();
+    let committed = match object
+        .metadata
+        .get(COMMITTED_METADATA_KEY)
+        .map(String::as_str)
+    {
+        Some("true") => "true",
+        Some("false") => "false",
+        _ => "unknown",
+    };
+    Ok((bytes, committed))
 }
 
 pub async fn build_control_client(endpoint: Option<&str>) -> Result<StorageControl, ApiError> {
@@ -412,6 +453,7 @@ mod tests {
         response::Response,
     };
     use google_cloud_storage::{Result as GcsResult, client::StorageControl, model};
+    use httptest::{Expectation, Server, matchers::request, responders::status_code};
 
     use super::*;
 
@@ -437,6 +479,65 @@ mod tests {
             .map(|line| String::from_utf8(line).expect("statsd line was not utf-8"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[actix_rt::test]
+    async fn download_counts_committed_status_per_completed_object() {
+        let mut server = Server::run();
+        let client = build_client(Some(&format!("http://{}", server.addr())))
+            .await
+            .unwrap();
+        let (metrics, recorded) = recording_metrics();
+        let url = "gs://test-bucket/object";
+
+        for (header, expected) in [
+            (Some("true"), "true"),
+            (Some("false"), "false"),
+            (None, "unknown"),
+            (Some("unexpected"), "unknown"),
+        ] {
+            let mut response = status_code(200).append_header("x-goog-generation", "1");
+            if let Some(value) = header {
+                response = response.append_header("x-goog-meta-committed", value);
+            }
+            server.expect(
+                Expectation::matching(request::method_path(
+                    "GET",
+                    "/storage/v1/b/test-bucket/o/object",
+                ))
+                .respond_with(response.body("payload")),
+            );
+            assert_eq!(
+                download_payload(&client, url, &metrics).await.unwrap(),
+                "payload"
+            );
+            let emitted = emitted(&recorded);
+            let counters: Vec<_> = emitted
+                .lines()
+                .filter(|line| line.starts_with(DOWNLOAD_COMMITTED_METRIC))
+                .collect();
+            assert_eq!(
+                counters,
+                [format!(
+                    "{DOWNLOAD_COMMITTED_METRIC}:1|c|#committed:{expected}"
+                )]
+            );
+            server.verify_and_clear();
+        }
+
+        for response in [
+            status_code(404).body("missing"),
+            status_code(200)
+                .append_header("x-goog-generation", "1")
+                .append_header("x-goog-meta-committed", "true")
+                .append_header("x-goog-hash", "crc32c=AAAAAA==")
+                .body("bad checksum"),
+        ] {
+            server.expect(Expectation::matching(request::method("GET")).respond_with(response));
+            assert!(download_payload(&client, url, &metrics).await.is_err());
+            assert!(!emitted(&recorded).contains(DOWNLOAD_COMMITTED_METRIC));
+            server.verify_and_clear();
+        }
     }
 
     /// Stub to record delete_object
