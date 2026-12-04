@@ -16,8 +16,63 @@ limits.
   can finalize and delete them. The reconciler's `GCS_PAYLOAD_BUCKET` must match
   syncserver's bucket.
 
+## Rolling deploys: disable transaction exclusion first
+
+**Turn transaction exclusion off for the duration of any rollout that changes
+`SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS`, in either direction.**
+
+A rolling deploy runs two pod generations side by side with different offload
+lists. `payload_link_changes` captures a write transaction only when the pod
+handling it considers the collection offloaded, so for as long as the
+generations disagree, a pod holding the stale list will exclude a transaction
+that touches a row the other generation gave a `payload_link`:
+
+1. A new pod handles `PUT /storage/C/bso1`, uploads the object and writes
+   `payload_link`. Its list has C, so the transaction is captured and the
+   reconciler finalizes the object -- pinning `customTime` out of reach of the
+   bucket lifecycle policy.
+2. An old pod handles a delete or an overwrite of that same BSO. Its list does
+   not have C, so the transaction is excluded. An inline overwrite nulls
+   `payload_link` just as a delete drops the row, and neither produces a
+   change record.
+
+The reconciler never hears about step 2, so that object is orphaned for good:
+nothing else deletes a finalized object. This needs no unusual interleaving --
+the load balancer spreads one user's requests across pods, so any delete or
+overwrite of a BSO the other generation wrote will do it, anywhere in the
+rollout window.
+
+Spanner ignores the per-transaction flag entirely while the stream itself opts
+out, which buys a safe window with no deploy and no config change:
+
+1. Disable exclusion:
+
+   ```sql
+   ALTER CHANGE STREAM payload_link_changes SET OPTIONS (
+     retention_period = '7d',
+     value_capture_type = 'OLD_AND_NEW_VALUES',
+     allow_txn_exclusion = false
+   );
+   ```
+
+2. Roll out the list change. Wait until every pod is on the new config.
+3. Re-enable exclusion by repeating the statement with
+   `allow_txn_exclusion = true`.
+
+Restate every option in both statements. Whether `SET OPTIONS` merges with or
+replaces the existing option set is undocumented, so naming only the option
+being changed risks silently resetting `retention_period` and
+`value_capture_type`.
+
+While exclusion is off the stream captures every write in the database, which
+is the volume it carried before exclusion existed. That is the whole cost, and
+it is also why this doubles as the fastest rollback of the feature: DDL only,
+no redeploy.
+
 ## Configure and deploy
 
+- Open the rollout window first, per
+  [Rolling deploys](#rolling-deploys-disable-transaction-exclusion-first).
 - Set `SYNC_SYNCSTORAGE__GCS_PAYLOAD_BUCKET` to the bucket name (without
   `gs://`) if it's not yet set.
 - Append the collection name to
@@ -33,7 +88,8 @@ limits.
    Unspecified fields inherit global limits.
 
 Deploy, and check whether `GET /1.5/1/info/configuration` advertises the
-intended collection overrides, if configured.
+intended collection overrides, if configured. Close the rollout window once
+every pod is on the new config.
 
 ## Offboarding a collection
 
@@ -59,7 +115,10 @@ To offboard:
    the row-deletion-policy TTL expire them) and wait for the reconciler to
    delete the corresponding objects. Confirm the bucket prefix is empty.
 3. Only then remove the name from
-   `SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` and deploy.
+   `SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` and deploy -- inside a
+   rollout window, as above. The generations disagree on the way out too, and
+   a collection drained in step 2 can still pick up fresh `payload_link` rows
+   from whichever pods have yet to be replaced.
 
 If a collection has already been removed prematurely, re-add it, drain it as
 above, then remove it again. Objects orphaned in the meantime have to be
