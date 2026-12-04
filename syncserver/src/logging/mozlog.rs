@@ -88,7 +88,8 @@ where
     }
 }
 
-/// An event's fields: tracing's `message` as `msg`, then every other field in order.
+/// An event's fields: tracing's `message` as `msg`, then every other field in order. The `log.*`
+/// fields `tracing-log` adds to `log` crate records are metadata and are left out.
 #[derive(Default)]
 struct EventFields {
     msg: Option<String>,
@@ -108,6 +109,7 @@ impl EventFields {
         // `msg` holds the message, so a field with that name would repeat the key.
         let name = match field.name() {
             "msg" => "msg_field",
+            name if name.starts_with("log.") => return,
             name => name,
         };
         self.fields.push((name, value));
@@ -199,7 +201,7 @@ impl Visit for HumanVisitor<'_, '_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if self.result.is_err() {
+        if self.result.is_err() || field.name().starts_with("log.") {
             return;
         }
         let space = if std::mem::take(&mut self.first) {
