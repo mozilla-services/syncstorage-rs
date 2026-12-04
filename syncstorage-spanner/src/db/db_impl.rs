@@ -32,12 +32,13 @@ pub(super) const PRETOUCH_TS: &str = "0001-01-01T00:00:00.00Z";
 /// `exclude_txn_from_change_streams_is_field_5`.
 const EXCLUDE_TXN_FROM_CHANGE_STREAMS_FIELD: u32 = 5;
 
-/// Build the `TransactionOptions` for a [`Db::begin`].
+/// Build the `TransactionOptions` for a [`SpannerDb::_begin`].
 ///
 /// Exclusion only applies to writes: a read-only transaction produces no
-/// change records to exclude. Spanner ignores the flag unless the change
-/// stream declares `allow_txn_exclusion` (see schema.ddl), so a deploy that
-/// gets ahead of the DDL is a no-op rather than an error.
+/// change records to exclude, and Spanner rejects the flag on one outright.
+/// Spanner also ignores the flag unless the change stream declares
+/// `allow_txn_exclusion` (see schema.ddl), so a deploy that gets ahead of the
+/// DDL is a no-op rather than an error.
 fn transaction_options(for_write: bool, exclude_from_change_streams: bool) -> TransactionOptions {
     let mut options = TransactionOptions::new();
     if for_write {
@@ -51,6 +52,90 @@ fn transaction_options(for_write: bool, exclude_from_change_streams: bool) -> Tr
         options.set_read_only(TransactionOptions_ReadOnly::new());
     }
     options
+}
+
+/// The transaction methods as inherent `async fn`s. Their futures are `Send`
+/// and the futures of the `Db` trait methods are not. `SpannerDbPool` needs
+/// `Send` futures to create a collection in `resolve_collection_id`.
+impl SpannerDb {
+    pub(crate) async fn _begin(&mut self, for_write: bool) -> DbResult<()> {
+        // Spanner records the transaction tag from beginTransaction, so it must
+        // be set here for the whole transaction to be tagged. See STOR-668.
+        let request_options = self.request_options();
+        let options = transaction_options(for_write, self.session.exclude_from_change_streams);
+        let spanner = &self.conn;
+        let mut req = BeginTransactionRequest::new();
+        req.set_session(spanner.session.get_name().to_owned());
+        req.set_options(options);
+        if let Some(request_options) = request_options {
+            req.set_request_options(request_options);
+        }
+        let mut transaction = spanner
+            .client
+            .begin_transaction_async_opt(&req, spanner.session_opt()?)?
+            .await?;
+
+        let transaction_id = transaction.take_id();
+        let mut ts = TransactionSelector::new();
+        ts.set_id(transaction_id);
+        self.session.transaction = Some(ts);
+        if for_write {
+            // Set only after begin succeeds. See STOR-658.
+            self.session.in_write_transaction = true;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn _commit(&mut self) -> DbResult<()> {
+        if !self.in_write_transaction() {
+            // read-only
+            return Ok(());
+        }
+
+        let request_options = self.request_options();
+        if let Some(transaction) = self.get_transaction().await? {
+            let spanner = &self.conn;
+
+            let mut req = CommitRequest::new();
+            req.set_session(spanner.session.get_name().to_owned());
+            req.set_transaction_id(transaction.get_id().to_vec());
+            if let Some(request_options) = request_options {
+                req.set_request_options(request_options);
+            }
+            spanner
+                .client
+                .commit_async_opt(&req, spanner.session_opt()?)?
+                .await?;
+            Ok(())
+        } else {
+            Err(DbError::internal("No transaction to commit".to_owned()))
+        }
+    }
+
+    pub(crate) async fn _rollback(&mut self) -> DbResult<()> {
+        if !self.in_write_transaction() {
+            // read-only
+            return Ok(());
+        }
+
+        if let Some(transaction) = self.get_transaction().await? {
+            let spanner = &self.conn;
+
+            let mut req = RollbackRequest::new();
+            req.set_session(spanner.session.get_name().to_owned());
+            req.set_transaction_id(transaction.get_id().to_vec());
+            spanner
+                .client
+                .rollback_async_opt(&req, spanner.session_opt()?)?
+                .await?;
+            Ok(())
+        } else {
+            // Unreachable: begin only sets in_write_transaction once it has a
+            // transaction. Kept as a sanity check. See STOR-658.
+            Err(DbError::internal("No transaction to rollback".to_owned()))
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -169,82 +254,15 @@ impl Db for SpannerDb {
     }
 
     async fn begin(&mut self, for_write: bool) -> DbResult<()> {
-        // Spanner records the transaction tag from beginTransaction, so it must
-        // be set here for the whole transaction to be tagged. See STOR-668.
-        let request_options = self.request_options();
-        let options = transaction_options(for_write, self.session.exclude_from_change_streams);
-        let spanner = &self.conn;
-        let mut req = BeginTransactionRequest::new();
-        req.set_session(spanner.session.get_name().to_owned());
-        req.set_options(options);
-        if let Some(request_options) = request_options {
-            req.set_request_options(request_options);
-        }
-        let mut transaction = spanner
-            .client
-            .begin_transaction_async_opt(&req, spanner.session_opt()?)?
-            .await?;
-
-        let transaction_id = transaction.take_id();
-        let mut ts = TransactionSelector::new();
-        ts.set_id(transaction_id);
-        self.session.transaction = Some(ts);
-        if for_write {
-            // Set only after begin succeeds. See STOR-658.
-            self.session.in_write_transaction = true;
-        }
-
-        Ok(())
+        self._begin(for_write).await
     }
 
     async fn commit(&mut self) -> DbResult<()> {
-        if !self.in_write_transaction() {
-            // read-only
-            return Ok(());
-        }
-
-        let request_options = self.request_options();
-        if let Some(transaction) = self.get_transaction().await? {
-            let spanner = &self.conn;
-
-            let mut req = CommitRequest::new();
-            req.set_session(spanner.session.get_name().to_owned());
-            req.set_transaction_id(transaction.get_id().to_vec());
-            if let Some(request_options) = request_options {
-                req.set_request_options(request_options);
-            }
-            spanner
-                .client
-                .commit_async_opt(&req, spanner.session_opt()?)?
-                .await?;
-            Ok(())
-        } else {
-            Err(DbError::internal("No transaction to commit".to_owned()))
-        }
+        self._commit().await
     }
 
     async fn rollback(&mut self) -> DbResult<()> {
-        if !self.in_write_transaction() {
-            // read-only
-            return Ok(());
-        }
-
-        if let Some(transaction) = self.get_transaction().await? {
-            let spanner = &self.conn;
-
-            let mut req = RollbackRequest::new();
-            req.set_session(spanner.session.get_name().to_owned());
-            req.set_transaction_id(transaction.get_id().to_vec());
-            spanner
-                .client
-                .rollback_async_opt(&req, spanner.session_opt()?)?
-                .await?;
-            Ok(())
-        } else {
-            // Unreachable: begin only sets in_write_transaction once it has a
-            // transaction. Kept as a sanity check. See STOR-658.
-            Err(DbError::internal("No transaction to rollback".to_owned()))
-        }
+        self._rollback().await
     }
 
     async fn get_collection_timestamp(

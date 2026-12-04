@@ -151,7 +151,7 @@ struct UserUpdates {
 }
 
 /// Optionally apply a timeout when running a future
-async fn apply_timeout<O, E>(
+pub(crate) async fn apply_timeout<O, E>(
     duration: Option<Duration>,
     fut: impl std::future::Future<Output = Result<O, E>>,
 ) -> Result<O, TokenserverError>
@@ -504,8 +504,8 @@ pub async fn delete_user_syncstorage_data(
     let Some(node) = &row.node else {
         // No node assignment means no location to derive and nothing to ask.
         info!(
-            "No node assigned, nothing to delete";
-            "metrics_uid" => &hashed_fxa_uid
+            metrics_uid = hashed_fxa_uid,
+            "No node assigned, nothing to delete"
         );
         metrics.incr_with_tag(METRIC_DELETE_SKIPPED, "reason", "no_node");
         metrics.incr_with_tag(METRIC_DELETE_REQUESTS, "result", "ok");
@@ -513,9 +513,9 @@ pub async fn delete_user_syncstorage_data(
     };
 
     info!(
-        "Deleting syncstorage data";
-        "metrics_uid" => &hashed_fxa_uid,
-        "uid" => row.uid
+        metrics_uid = hashed_fxa_uid,
+        uid = row.uid,
+        "Deleting syncstorage data"
     );
 
     apply_timeout(
@@ -740,7 +740,7 @@ pub async fn test_error() -> Result<HttpResponse, TokenserverError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -839,7 +839,7 @@ mod tests {
         make_app_from_state(state).await
     }
 
-    fn make_state_with_db_pool(
+    pub(crate) fn make_state_with_db_pool(
         set_verifiers: Vec<SETVerifierImpl>,
         db_pool: Box<dyn tokenserver_db::DbPool>,
     ) -> ServerState {
@@ -1070,7 +1070,7 @@ mod tests {
 
     const TEST_DELETE_AUD: &str = "urn:mozilla:fxa:tokenserver";
     const TEST_DELETE_ISS: &str = "https://accounts.firefox.com";
-    const TEST_FXA_UID: &str = "testuid";
+    const TEST_FXA_UID: &str = "0123456789abcdef0123456789abcdef";
 
     /// Mint the assertion the endpoint expects, the way FxA will.
     fn assertion(sub: &str) -> DeleteAssertionBuilder {
@@ -1244,7 +1244,10 @@ mod tests {
         // And it must look the user up by the derived FxA email.
         let lookups = call_log.get_users.lock().unwrap();
         assert_eq!(lookups.len(), 1);
-        assert_eq!(lookups[0].email, "testuid@api.accounts.firefox.com");
+        assert_eq!(
+            lookups[0].email,
+            "0123456789abcdef0123456789abcdef@api.accounts.firefox.com"
+        );
     }
 
     #[actix_web::test]
@@ -1457,7 +1460,7 @@ mod tests {
             // Validly signed, but naming a different user than the path.
             (
                 "sub does not match the path",
-                Some(assertion("otheruid").build()),
+                Some(assertion("fedcba9876543210fedcba9876543210").build()),
             ),
             // A webhook SET must not authorize a deletion.
             (

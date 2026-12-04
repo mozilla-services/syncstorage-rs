@@ -49,8 +49,10 @@ const MYSQL_UID_REGEX: &str = r"[0-9]{1,10}";
 const SYNC_VERSION_PATH: &str = "1.5";
 
 /// Four segments deliberately. A three segment path such as
-/// `/1.0/users/{fxa_uid}` would be matched by `/1.0/{application}/{version}`
-pub const FXA_DELETE_DATA_PATH: &str = r"/1.0/users/{fxa_uid:[A-Za-z0-9_-]{1,64}}/storage";
+/// `/1.0/users/{fxa_uid}` would be matched by `/1.0/{application}/{version}`.
+/// `fxa_uid` mirrors FxA's own uid validator: exactly 32 hex characters
+/// (fxa-auth-server `lib/routes/validators.js`).
+pub const FXA_DELETE_DATA_PATH: &str = r"/1.0/users/{fxa_uid:[0-9a-fA-F]{32}}/storage";
 
 #[cfg(test)]
 mod test;
@@ -530,26 +532,32 @@ impl Server {
                     settings.statsd_host.as_deref(),
                     settings.statsd_port,
                 )?,
-                blocking_threadpool,
+                blocking_threadpool.clone(),
             )?;
             state.init().await;
             let last_seen_drain = start_last_seen(&settings.tokenserver, &mut state)?;
 
-            (Some(state), last_seen_drain)
-        } else {
-            // Only spawn a metric-reporting task if tokenserver is not running; if tokenserver is
-            // running, we are running syncstorange and tokenserver as a single service, which
-            // is only done for self-hosters.
+            // Syncstorage and Tokenserver run as a single service: report the Tokenserver
+            // pool with the Tokenserver statsd label, as the Tokenserver-only service does.
             spawn_metric_periodic_reporter(
                 Duration::from_secs(10),
-                metrics.clone(),
-                db_pool.clone(),
-                blocking_threadpool,
+                state.metrics.clone(),
+                state.db_pool.clone(),
+                blocking_threadpool.clone(),
                 settings.include_hostname_tag,
             )?;
 
+            (Some(state), last_seen_drain)
+        } else {
             (None, None)
         };
+        spawn_metric_periodic_reporter(
+            Duration::from_secs(10),
+            metrics.clone(),
+            db_pool.clone(),
+            blocking_threadpool,
+            settings.include_hostname_tag,
+        )?;
 
         let mut server = HttpServer::new(move || {
             let syncstorage_state = ServerState {
@@ -657,7 +665,6 @@ fn start_last_seen(
     settings: &tokenserver_settings::Settings,
     state: &mut tokenserver::ServerState,
 ) -> Result<Option<LastSeenDrain>, ApiError> {
-    use crate::logging::row_logger;
     use tokenserver::last_seen::{
         Collector, Coordinator, RowLog, Shutdown, Uploader, finish_shutdown,
     };
@@ -673,7 +680,7 @@ fn start_last_seen(
         .unwrap_or_default();
     let metrics = Arc::clone(&state.metrics);
     let collector = Arc::new(Collector::new(Arc::clone(&metrics)));
-    let row_log = RowLog::spawn(row_logger()?)?;
+    let row_log = RowLog::spawn(crate::logging::row_write_failures(), None)?;
     let uploader = Arc::new(Uploader::new(
         staging_table,
         row_log.clone(),
