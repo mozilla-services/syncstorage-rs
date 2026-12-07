@@ -126,6 +126,31 @@ impl DbPool for SpannerDbPool {
             .map(|db| Box::new(db) as Box<dyn Db<Error = Self::Error>>)
     }
 
+    async fn resolve_collection_id(&self, name: &str) -> DbResult<i32> {
+        if let Some(id) = self.coll_cache.get_id(name).await {
+            return Ok(id);
+        }
+
+        // The upload needs the id before the BSO transaction opens, so the
+        // lookup gets its own transaction. It also creates a missing
+        // collection.
+        let mut db = self.get_spanner_db().await?;
+        db._begin(true).await?;
+        match db.get_or_create_collection_id(name).await {
+            Ok(id) => {
+                db._commit().await?;
+                // Cache only after the commit. An id from a transaction that
+                // rolled back can later go to a different collection.
+                self.coll_cache.put(id, name.to_owned()).await;
+                Ok(id)
+            }
+            Err(e) => {
+                db._rollback().await?;
+                Err(e)
+            }
+        }
+    }
+
     fn validate_batch_id(&self, id: String) -> DbResult<()> {
         super::db::validate_batch_id(&id)
     }

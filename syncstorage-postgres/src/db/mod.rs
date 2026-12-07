@@ -126,7 +126,10 @@ impl PgDb {
         Ok(collection_id)
     }
 
-    async fn _get_collection_id(&mut self, name: &str) -> DbResult<results::GetCollectionId> {
+    pub(super) async fn _get_collection_id(
+        &mut self,
+        name: &str,
+    ) -> DbResult<results::GetCollectionId> {
         if let Some(id) = self.coll_cache.get_id(name)? {
             return Ok(id);
         }
@@ -248,8 +251,10 @@ impl PgDb {
             if self.quota.enforced {
                 return Err(DbError::quota());
             } else {
-                warn!("Quota at limit for user ({} bytes)", usage.total_bytes;
-                      "collection" => collection);
+                warn!(
+                    collection,
+                    "Quota at limit for user ({} bytes)", usage.total_bytes
+                );
             }
         }
         Ok(Some(usage.total_bytes))
@@ -263,7 +268,7 @@ impl PgDb {
     ) -> DbResult<results::GetQuotaUsage> {
         let (total_bytes, count): (i64, i64) = bsos::table
             .select((
-                sql::<BigInt>("COALESCE(SUM(LENGTH(COALESCE(payload, ''))),0)::BIGINT"),
+                sql::<BigInt>("COALESCE(SUM(OCTET_LENGTH(COALESCE(payload, ''))),0)::BIGINT"),
                 sql::<BigInt>("COALESCE(COUNT(*),0)"),
             ))
             .filter(bsos::user_id.eq(user_id))

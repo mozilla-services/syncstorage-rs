@@ -23,6 +23,7 @@ use utoipa;
 use crate::{
     error::{ApiError, ApiErrorKind},
     server::ServerState,
+    tokenserver,
     web::{
         extractors::{
             BsoPutRequest, BsoRequest, CollectionPostRequest, CollectionRequest, EmitApiMetric,
@@ -223,7 +224,7 @@ pub async fn delete_all(
     path = "/1.5/{uid}/storage/{collection}",
     tag = "syncstorage",
     summary = "Delete a collection or BSO(s) within collection",
-    description = "Deletes an entire collection or specific BSOs within a collection if IDs are specified. When confirmation is enabled, deleting an entire collection requires the X-Confirm-Delete: 1 header. If required confirmation is missing, the server leaves the collection unchanged and returns HTTP 200 with the existing storage timestamp.",
+    description = "Deletes an entire collection or specific BSOs within a collection if IDs are specified. When confirmation is enabled, deleting an entire collection other than tabs requires the X-Confirm-Delete: 1 header. If required confirmation is missing, the server leaves the collection unchanged and returns HTTP 200 with the existing storage timestamp.",
     params(
         ("uid" = String, Path, description = "User ID"),
         ("collection" = String, Path, description = "Collection name"),
@@ -245,8 +246,11 @@ pub async fn delete_collection(
         .headers()
         .get("x-confirm-delete")
         .is_some_and(|value| value.as_bytes() == b"1");
-    let ignore_delete =
-        state.require_collection_delete_confirmation && coll.query.ids.is_empty() && !confirmed;
+    // Tabs are per-device records, so clients may still delete the whole collection.
+    let ignore_delete = state.require_collection_delete_confirmation
+        && coll.query.ids.is_none()
+        && !confirmed
+        && coll.collection != "tabs";
     let db_pool = if ignore_delete {
         db_pool.with_read_only_transaction()
     } else {
@@ -261,13 +265,13 @@ pub async fn delete_collection(
                 return Ok(HttpResponse::Ok().json(db.get_storage_timestamp(coll.user_id).await?));
             }
 
-            let delete_bsos = !coll.query.ids.is_empty();
-            let timestamp = if delete_bsos {
+            let delete_bsos = coll.query.ids.is_some();
+            let timestamp = if let Some(ids) = &coll.query.ids {
                 coll.emit_api_metric("request.delete_bsos");
                 db.delete_bsos(params::DeleteBsos {
                     user_id: coll.user_id.clone(),
                     collection: coll.collection.clone(),
-                    ids: coll.query.ids.clone(),
+                    ids: ids.clone(),
                 })
                 .await
             } else {
@@ -335,7 +339,7 @@ pub async fn get_collection(
         sort: coll.query.sort,
         limit: coll.query.limit,
         offset: coll.query.offset,
-        ids: coll.query.ids.clone(),
+        ids: coll.query.ids.clone().unwrap_or_default(),
         full: coll.query.full,
         collection: coll.collection.clone(),
     };
@@ -484,7 +488,6 @@ pub async fn post_collection(
     let metrics = coll.metrics.clone();
     let mut offload_urls: Vec<String> = Vec::new();
     if let Some(bucket) = offload_bucket(&state, &coll.collection) {
-        let client = state.gcs_client()?;
         // Take the payloads for concurrent uploads, with index to bind the payload url back to the
         // bso. The upload step needs the bso id so it can write it to the gcs object metadata.
         let pending: Vec<(usize, String, String)> = coll
@@ -498,47 +501,61 @@ pub async fn post_collection(
             })
             .collect();
 
-        let user_id = &coll.user_id;
-        let prefix = state.gcs_payload_prefix.as_str();
-        // fail-fast on first failure uploads; successful, orphaned uploads rely on GCS lifecyle
-        // policy for clean-up.
-        // The payload's byte length is recorded alongside its URL: once the
-        // payload lives in GCS the row's own payload column is NULL, so its
-        // size is only knowable here.
-        let started = Instant::now();
-        let uploaded = stream::iter(pending)
-            .map(|(i, bso_id, payload)| {
-                let client = client.clone();
-                let metrics = metrics.clone();
-                let payload_size = payload.len() as i64;
-                async move {
-                    upload_payload(&client, bucket, prefix, user_id, &bso_id, payload, &metrics)
+        if !pending.is_empty() {
+            let client = state.gcs_client()?;
+            let user_id = &coll.user_id;
+            let collection_id = state
+                .db_pool
+                .resolve_collection_id(&coll.collection)
+                .await?;
+            // fail-fast on first failure uploads; successful, orphaned uploads rely on GCS lifecyle
+            // policy for clean-up.
+            // The payload's byte length is recorded alongside its URL: once the
+            // payload lives in GCS the row's own payload column is NULL, so its
+            // size is only knowable here.
+            let started = Instant::now();
+            let uploaded = stream::iter(pending)
+                .map(|(i, bso_id, payload)| {
+                    let client = client.clone();
+                    let metrics = metrics.clone();
+                    let payload_size = payload.len() as i64;
+                    async move {
+                        upload_payload(
+                            &client,
+                            bucket,
+                            user_id,
+                            collection_id,
+                            &bso_id,
+                            payload,
+                            &metrics,
+                        )
                         .await
                         .map(|url| (i, (url, payload_size)))
-                }
-            })
-            .buffer_unordered(state.gcs_payload_max_concurrency.get())
-            .try_collect::<Vec<_>>()
-            .await;
-        // Recorded before the `?`, so a fail-fast batch still reports the time
-        // it spent before giving up.
-        record_batch(
-            &metrics,
-            OP_UPLOAD,
-            "post_collection",
-            started.elapsed(),
-            uploaded.is_ok(),
-        );
-        let uploads = uploaded?;
+                    }
+                })
+                .buffer_unordered(state.gcs_payload_max_concurrency.get())
+                .try_collect::<Vec<_>>()
+                .await;
+            // Recorded before the `?`, so a fail-fast batch still reports the time
+            // it spent before giving up.
+            record_batch(
+                &metrics,
+                OP_UPLOAD,
+                "post_collection",
+                started.elapsed(),
+                uploaded.is_ok(),
+            );
+            let uploads = uploaded?;
 
-        // Track uploaded URLs so they can be cleaned up from GCS if the DB
-        // transaction below fails.
-        offload_urls.extend(uploads.iter().map(|(_, (url, _))| url.clone()));
+            // Track uploaded URLs so they can be cleaned up from GCS if the DB
+            // transaction below fails.
+            offload_urls.extend(uploads.iter().map(|(_, (url, _))| url.clone()));
 
-        reattach_by_index(&mut coll.bsos.valid, uploads, |bso, (url, payload_size)| {
-            bso.payload_link = Some(url);
-            bso.payload_size = Some(payload_size);
-        });
+            reattach_by_index(&mut coll.bsos.valid, uploads, |bso, (url, payload_size)| {
+                bso.payload_link = Some(url);
+                bso.payload_size = Some(payload_size);
+            });
+        }
     }
 
     // Tag the transaction as a batch commit so Spanner records it on the change
@@ -907,11 +924,15 @@ pub async fn put_bso(
         // Recorded before the upload consumes the payload: the row's payload
         // column is NULL once offloaded, so its size is only knowable here.
         payload_size = Some(payload.len() as i64);
+        let collection_id = state
+            .db_pool
+            .resolve_collection_id(&bso_req.collection)
+            .await?;
         let url = upload_payload(
             state.gcs_client()?,
             bucket,
-            &state.gcs_payload_prefix,
             &bso_req.user_id,
+            collection_id,
             &bso_req.bso,
             payload,
             &metrics,
@@ -987,13 +1008,13 @@ pub async fn get_configuration(state: Data<ServerState>) -> HttpResponse {
     path = "/__heartbeat__",
     tag = "dockerflow",
     summary = "Service health check",
-    description = "Returns health status of the service including database connectivity and quota status.",
+    description = "Returns health status of the service including database connectivity and quota status. When Tokenserver is enabled in the same service, the response also reports the Tokenserver database as `tokenserver_database`.",
     responses(
         (status = 200, description = "Service is healthy", content_type = "application/json"),
         (status = 503, description = "Service is unhealthy", content_type = "application/json"),
     )
 )]
-pub async fn heartbeat(hb: HeartbeatRequest) -> Result<HttpResponse, ApiError> {
+pub async fn heartbeat(hb: HeartbeatRequest, req: HttpRequest) -> Result<HttpResponse, ApiError> {
     let mut checklist = HashMap::new();
     checklist.insert(
         "version".to_owned(),
@@ -1003,29 +1024,48 @@ pub async fn heartbeat(hb: HeartbeatRequest) -> Result<HttpResponse, ApiError> {
 
     checklist.insert("quota".to_owned(), serde_json::to_value(hb.quota)?);
 
-    match db.check().await {
-        Ok(result) => {
-            if result {
-                checklist.insert("database".to_owned(), Value::from("Ok"));
-            } else {
-                checklist.insert("database".to_owned(), Value::from("Err"));
+    let mut checks = vec![("database", db.check().await.map_err(|e| format!("{:?}", e)))];
+    // Return the connection to the pool instead of waiting on the Tokenserver check
+    drop(db);
+    // The Tokenserver state is registered only when Tokenserver runs in this
+    // service.  Its database is then a dependency of this service too.
+    if let Some(state) = req.app_data::<Data<tokenserver::ServerState>>() {
+        let result = match state.db_pool.get().await {
+            Ok(mut db) => tokenserver::handlers::apply_timeout(db.timeout(), db.check()).await,
+            Err(e) => Err(e.into()),
+        };
+        checks.push((
+            "tokenserver_database",
+            result.map_err(|e| format!("{:?}", e)),
+        ));
+    }
+
+    let mut status = "Ok";
+    let mut http_status = StatusCode::OK;
+    for (name, result) in checks {
+        match result {
+            Ok(true) => {
+                checklist.insert(name.to_owned(), Value::from("Ok"));
+            }
+            Ok(false) => {
+                status = "Err";
+                checklist.insert(name.to_owned(), Value::from("Err"));
                 checklist.insert(
-                    "database_msg".to_owned(),
+                    format!("{name}_msg"),
                     Value::from("check failed without error"),
                 );
-            };
-            let status = if result { "Ok" } else { "Err" };
-            checklist.insert("status".to_owned(), Value::from(status));
-
-            Ok(HttpResponse::Ok().json(checklist))
-        }
-        Err(e) => {
-            error!("Heartbeat error: {:?}", e);
-            checklist.insert("status".to_owned(), Value::from("Err"));
-            checklist.insert("database".to_owned(), Value::from("Unknown"));
-            Ok(HttpResponse::ServiceUnavailable().json(checklist))
+            }
+            Err(e) => {
+                error!("Heartbeat error: {}: {}", name, e);
+                status = "Err";
+                http_status = StatusCode::SERVICE_UNAVAILABLE;
+                checklist.insert(name.to_owned(), Value::from("Unknown"));
+            }
         }
     }
+    checklist.insert("status".to_owned(), Value::from(status));
+
+    Ok(HttpResponseBuilder::new(http_status).json(checklist))
 }
 
 #[utoipa::path(
