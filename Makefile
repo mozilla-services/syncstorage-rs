@@ -19,6 +19,7 @@ HAWK_DIR := $(TOOLS_DIR)/hawk
 INTEGRATION_TEST_DIR := $(TOOLS_DIR)/integration_tests
 INTEGRATION_TEST_DIR_TOKENSERVER := $(TOOLS_DIR)/integration_tests/tokenserver
 SPANNER_DIR := $(TOOLS_DIR)/spanner
+TOKENSERVER_TEST_BACKEND ?= mysql
 TOKENSERVER_UTIL_DIR := $(TOOLS_DIR)/tokenserver
 LOAD_TEST_DIR := $(TOOLS_DIR)/tokenserver/loadtests
 SYNCSTORAGE_LOAD_TEST_DIR := $(TOOLS_DIR)/syncstorage-loadtest
@@ -40,6 +41,7 @@ TEST_FILE_PREFIX := $(if $(GITHUB_ACTIONS),$(GITHUB_RUN_NUMBER)__$(EPOCH_TIME)__
 UNIT_MYSQL_JUNIT_XML := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__mysql-results.xml
 UNIT_POSTGRES_JUNIT_XML := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__postgres-results.xml
 UNIT_SPANNER_JUNIT_XML := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__spanner-results.xml
+UNIT_TOKENSERVER_JUNIT_XML := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__tokenserver-$(TOKENSERVER_TEST_BACKEND)-results.xml
 UNIT_COVERAGE_MYSQL_JSON := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__mysql-coverage.json
 UNIT_COVERAGE_POSTGRES_JSON := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__postgres-coverage.json
 UNIT_COVERAGE_SPANNER_JSON := $(TEST_RESULTS_DIR)/$(TEST_FILE_PREFIX)unit__spanner-coverage.json
@@ -288,11 +290,14 @@ postgres_test_with_coverage:
 	mv target/nextest/${TEST_PROFILE}/junit.xml ${UNIT_POSTGRES_JUNIT_XML}
 	exit $$exit_code
 
-.ONESHELL:
-run_token_server_integration_tests:
-	cd tools/tokenserver
-	poetry install --no-root --without dev
-	poetry run pytest tools/tokenserver --junit-xml=${INTEGRATION_JUNIT_XML}
+.PHONY: run_tokenserver_unit_tests
+run_tokenserver_unit_tests:
+	$(if $(filter file,$(origin SYNC_TOKENSERVER__DATABASE_URL)),$(error Set an explicit SYNC_TOKENSERVER__DATABASE_URL to a disposable migrated database))
+	$(if $(strip $(SYNC_TOKENSERVER__DATABASE_URL)),,$(error Set an explicit nonempty SYNC_TOKENSERVER__DATABASE_URL to a disposable migrated database))
+	mkdir -p $(TEST_RESULTS_DIR)
+	SYNC_TOKENSERVER__DATABASE_URL=$(SYNC_TOKENSERVER__DATABASE_URL) \
+	$(POETRY) -C $(TOKENSERVER_UTIL_DIR) run pytest . \
+		--junit-xml=$(abspath $(UNIT_TOKENSERVER_JUNIT_XML))
 
 run_local_e2e_tests:
 	PYTHONPATH=$(PWD)/tools \
@@ -537,39 +542,51 @@ doc-prev:  ##  Generate live preview of docs and open in browser.
 
 SWAGGER_IMG := swaggerapi/swagger-ui
 SWAGGER_NAME := swagger-ui-preview
+SWAGGER_ADMIN_NAME := swagger-ui-admin-preview
 OPENAPI_FILE := openapi.json
+OPENAPI_ADMIN_FILE := openapi-admin.json
 
-.PHONY: api-prev
-api-prev: ## Generate live preview of OpenAPI Swagger Docs and open in browser (port 8080).
+# $(1) cargo example to generate the spec, $(2) output file,
+# $(3) container name, $(4) host port.
+define swagger_preview
 	@set -e; \
 	echo "Generating OpenAPI spec..."; \
-	cargo run --example generate_openapi_spec > $(OPENAPI_FILE); \
+	cargo run --example $(1) > $(2); \
 	echo "Starting Swagger UI..."; \
-	cid="$$(docker ps -q -f name=^/$(SWAGGER_NAME)$$)"; \
+	cid="$$(docker ps -q -f name=^/$(3)$$)"; \
 	if [ -n "$$cid" ]; then \
 	  echo "Restarting existing container $$cid"; \
 	  docker restart "$$cid" >/dev/null; \
 	else \
-	  old="$$(docker ps -aq -f name=^/$(SWAGGER_NAME)$$)"; \
+	  old="$$(docker ps -aq -f name=^/$(3)$$)"; \
 	  if [ -n "$$old" ]; then \
 	    echo "Removing stale container $$old"; \
 	    docker rm -f "$$old" >/dev/null || true; \
 	  fi; \
 	  cid="$$(docker run -d --rm \
-	    --name $(SWAGGER_NAME) \
-	    -p 8080:8080 \
+	    --name $(3) \
+	    -p $(4):8080 \
 	    -e SWAGGER_JSON=/openapi.json \
-	    -v $$(pwd)/$(OPENAPI_FILE):/openapi.json:ro \
+	    -v $$(pwd)/$(2):/openapi.json:ro \
 	    $(SWAGGER_IMG))"; \
 	  echo "Started container $$cid"; \
 	fi; \
 	if command -v open >/dev/null 2>&1; then \
-	  open http://localhost:8080; \
+	  open http://localhost:$(4); \
 	elif command -v xdg-open >/dev/null 2>&1; then \
-	  xdg-open http://localhost:8080; \
+	  xdg-open http://localhost:$(4); \
 	else \
-	  echo "Open http://localhost:8080 manually"; \
+	  echo "Open http://localhost:$(4) manually"; \
 	fi; \
 	trap 'echo ""; echo "Stopping Swagger UI..."; docker stop "$$cid" >/dev/null || true' INT TERM EXIT; \
 	echo "Swagger UI running (Ctrl-C to stop)"; \
 	wait
+endef
+
+.PHONY: api-prev
+api-prev: ## Generate live preview of OpenAPI Swagger Docs and open in browser (port 8080).
+	$(call swagger_preview,generate_openapi_spec,$(OPENAPI_FILE),$(SWAGGER_NAME),8080)
+
+.PHONY: api-prev-admin
+api-prev-admin: ## Generate live preview of the administrative OpenAPI Swagger Docs and open in browser (port 8081).
+	$(call swagger_preview,generate_admin_openapi_spec,$(OPENAPI_ADMIN_FILE),$(SWAGGER_ADMIN_NAME),8081)

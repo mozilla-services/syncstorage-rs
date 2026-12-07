@@ -151,7 +151,7 @@ struct UserUpdates {
 }
 
 /// Optionally apply a timeout when running a future
-async fn apply_timeout<O, E>(
+pub(crate) async fn apply_timeout<O, E>(
     duration: Option<Duration>,
     fut: impl std::future::Future<Output = Result<O, E>>,
 ) -> Result<O, TokenserverError>
@@ -328,6 +328,24 @@ pub struct DeleteUserDataResult {
     deleted: bool,
 }
 
+#[utoipa::path(
+    post,
+    path = "/1.0/webhooks/fxa/events",
+    tag = "tokenserver-admin",
+    summary = "Receive FxA account event notifications",
+    description = "Consumes Security Event Tokens (SETs) from the FxA Event Broker and \
+                   applies them to the Tokenserver user records: `delete-user` retires \
+                   the user, `password-change` bumps their generation. Unrecognized \
+                   event types are dropped. The SET is a JWT carried in the \
+                   `Authorization: Bearer` header and verified against FxA's public \
+                   JWKs; there is no request body. Not an end-user endpoint, and only \
+                   routed when `fxa_webhook_enabled` is set.",
+    responses(
+        (status = 200, description = "Events accepted (including when every event was dropped as unhandled)"),
+        (status = 401, description = "Unauthorized - the SET is missing, malformed, or not signed by a known FxA key"),
+        (status = 500, description = "Internal Server Error"),
+    )
+)]
 pub async fn handle_fxa_events(
     FxaWebhookToken(claims): FxaWebhookToken,
     DbWrapper(mut db): DbWrapper,
@@ -392,7 +410,7 @@ pub async fn handle_fxa_events(
 #[utoipa::path(
     delete,
     path = "/1.0/users/{fxa_uid}/storage",
-    tag = "tokenserver",
+    tag = "tokenserver-admin",
     summary = "Delete a user's syncstorage data",
     description = "Deletes all syncstorage data for the user's current node assignment, \
                    leaving the Tokenserver user record intact so the account can keep \
@@ -486,8 +504,8 @@ pub async fn delete_user_syncstorage_data(
     let Some(node) = &row.node else {
         // No node assignment means no location to derive and nothing to ask.
         info!(
-            "No node assigned, nothing to delete";
-            "metrics_uid" => &hashed_fxa_uid
+            metrics_uid = hashed_fxa_uid,
+            "No node assigned, nothing to delete"
         );
         metrics.incr_with_tag(METRIC_DELETE_SKIPPED, "reason", "no_node");
         metrics.incr_with_tag(METRIC_DELETE_REQUESTS, "result", "ok");
@@ -495,9 +513,9 @@ pub async fn delete_user_syncstorage_data(
     };
 
     info!(
-        "Deleting syncstorage data";
-        "metrics_uid" => &hashed_fxa_uid,
-        "uid" => row.uid
+        metrics_uid = hashed_fxa_uid,
+        uid = row.uid,
+        "Deleting syncstorage data"
     );
 
     apply_timeout(
@@ -722,7 +740,7 @@ pub async fn test_error() -> Result<HttpResponse, TokenserverError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -743,7 +761,7 @@ mod tests {
         DeleteAssertionBuilder, OTHER_PRIVATE_KEY_PEM, TEST_PRIVATE_KEY_PEM, make_set,
         other_test_jwk, test_jwk,
     };
-    use tokenserver_auth::{FxaDeleteAssertionVerifier, MockVerifier, SETVerifierImpl, oauth};
+    use tokenserver_auth::{FxaAdminAssertionVerifier, MockVerifier, SETVerifierImpl, oauth};
     use tokenserver_db::MAX_GENERATION;
     use tokenserver_db::mock::MockDbPool;
     use tokenserver_db::results::GetRawUser;
@@ -751,7 +769,7 @@ mod tests {
 
     use crate::build_app_without_syncstorage;
     use crate::error::ApiError;
-    use crate::server::{ApiDoc, TOKENSERVER_DOCS_URL};
+    use crate::server::{AdminApiDoc, ApiDoc, TOKENSERVER_DOCS_URL};
     use crate::tokenserver::handlers::node_fxa_kid;
     use crate::tokenserver::{self, ServerState};
     use crate::web::middleware;
@@ -821,7 +839,7 @@ mod tests {
         make_app_from_state(state).await
     }
 
-    fn make_state_with_db_pool(
+    pub(crate) fn make_state_with_db_pool(
         set_verifiers: Vec<SETVerifierImpl>,
         db_pool: Box<dyn tokenserver_db::DbPool>,
     ) -> ServerState {
@@ -845,7 +863,7 @@ mod tests {
             fxa_webhook_enabled: true,
             fxa_webhook_metrics_only: false,
             fxa_delete_data_enabled: false,
-            delete_assertion_verifiers: vec![],
+            admin_assertion_verifiers: vec![],
             storage_client: reqwest::Client::new(),
             allow_new_users: true,
             #[cfg(feature = "last_seen")]
@@ -1050,9 +1068,9 @@ mod tests {
 
     // ---- FxA-triggered syncstorage data deletion ----
 
-    const TEST_DELETE_AUD: &str = "urn:mozilla:fxa:tokenserver:sync-data-delete";
+    const TEST_DELETE_AUD: &str = "urn:mozilla:fxa:tokenserver";
     const TEST_DELETE_ISS: &str = "https://accounts.firefox.com";
-    const TEST_FXA_UID: &str = "testuid";
+    const TEST_FXA_UID: &str = "0123456789abcdef0123456789abcdef";
 
     /// Mint the assertion the endpoint expects, the way FxA will.
     fn assertion(sub: &str) -> DeleteAssertionBuilder {
@@ -1088,8 +1106,8 @@ mod tests {
         let (pool, call_log) = tokenserver_db::mock::MockDbPool::with_users(users);
         let mut state = make_state_with_db_pool(vec![], Box::new(pool));
         state.fxa_delete_data_enabled = true;
-        state.delete_assertion_verifiers = vec![
-            FxaDeleteAssertionVerifier::new(&test_jwk(), TEST_DELETE_AUD, TEST_DELETE_ISS).unwrap(),
+        state.admin_assertion_verifiers = vec![
+            FxaAdminAssertionVerifier::new(&test_jwk(), TEST_DELETE_AUD, TEST_DELETE_ISS).unwrap(),
         ];
         (make_app_from_state(state).await, call_log)
     }
@@ -1226,7 +1244,10 @@ mod tests {
         // And it must look the user up by the derived FxA email.
         let lookups = call_log.get_users.lock().unwrap();
         assert_eq!(lookups.len(), 1);
-        assert_eq!(lookups[0].email, "testuid@api.accounts.firefox.com");
+        assert_eq!(
+            lookups[0].email,
+            "0123456789abcdef0123456789abcdef@api.accounts.firefox.com"
+        );
     }
 
     #[actix_web::test]
@@ -1380,10 +1401,10 @@ mod tests {
             )]);
             let mut state = make_state_with_db_pool(vec![], Box::new(pool));
             state.fxa_delete_data_enabled = true;
-            state.delete_assertion_verifiers = jwks
+            state.admin_assertion_verifiers = jwks
                 .iter()
                 .map(|jwk| {
-                    FxaDeleteAssertionVerifier::new(jwk, TEST_DELETE_AUD, TEST_DELETE_ISS).unwrap()
+                    FxaAdminAssertionVerifier::new(jwk, TEST_DELETE_AUD, TEST_DELETE_ISS).unwrap()
                 })
                 .collect();
             let app = make_app_from_state(state).await;
@@ -1439,7 +1460,7 @@ mod tests {
             // Validly signed, but naming a different user than the path.
             (
                 "sub does not match the path",
-                Some(assertion("otheruid").build()),
+                Some(assertion("fedcba9876543210fedcba9876543210").build()),
             ),
             // A webhook SET must not authorize a deletion.
             (

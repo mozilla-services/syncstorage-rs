@@ -46,7 +46,8 @@ lazy_static! {
     static ref SERVER_LIMITS: Arc<ServerLimits> = Arc::new(ServerLimits::default());
     static ref SECRETS: Arc<Secrets> =
         Arc::new(Secrets::new("foo").expect("Could not get Secrets in server/test.rs"));
-    static ref RAND_UID: u32 = rand::random_range(0..10000);
+    // Spanner commits test writes and keys users by fxa_uid, so a narrow range collides
+    static ref RAND_UID: u64 = rand::random();
 }
 
 const TEST_HOST: &str = "localhost";
@@ -722,14 +723,15 @@ mod collection_deletion_confirmation {
             state.metrics = Arc::new(StatsdClient::builder("syncstorage", sink).build());
             let app = init_app!(settings, state).await;
 
-            for (query, confirmation, whole, ignored_when_enabled) in [
-                ("", None, 1, true),
-                ("", Some("1"), 1, false),
-                ("", Some("invalid"), 1, true),
-                ("?ids=record", None, 0, false),
+            for (name, query, confirmation, whole, ignored_when_enabled) in [
+                ("bookmarks", "", None, 1, true),
+                ("bookmarks", "", Some("1"), 1, false),
+                ("bookmarks", "", Some("invalid"), 1, true),
+                ("bookmarks", "?ids=record", None, 0, false),
+                ("tabs", "", None, 1, false),
             ] {
                 let user = rand::random_range(100_000_000..1_000_000_000_u64);
-                let path = format!("/1.5/{user}/storage/bookmarks{query}");
+                let path = format!("/1.5/{user}/storage/{name}{query}");
                 let mut request = user_request(user, http::Method::DELETE, &path, None);
                 if let Some(value) = confirmation {
                     request = request.insert_header(("X-Confirm-Delete", value));
@@ -815,6 +817,37 @@ mod collection_deletion_confirmation {
                 assert!(collections.body.get(&name).is_none());
             }
         }
+    }
+
+    #[actix_rt::test]
+    async fn tabs_deletion_needs_no_confirmation() {
+        let user = rand::random_range(100_000_000..1_000_000_000_u64);
+        let path = format!("/1.5/{user}/storage/tabs");
+        let app = init_app!(settings(true)).await;
+        send(
+            &app,
+            user_request(
+                user,
+                http::Method::PUT,
+                &format!("{path}/record"),
+                Some(json!({"payload": "delete me"})),
+            ),
+            StatusCode::OK,
+        )
+        .await;
+        actix_rt::time::sleep(Duration::from_millis(10)).await;
+        send(
+            &app,
+            user_request(user, http::Method::DELETE, &path, None),
+            StatusCode::OK,
+        )
+        .await;
+        send(
+            &app,
+            user_request(user, http::Method::GET, &format!("{path}/record"), None),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
     }
 
     #[actix_rt::test]
@@ -1235,6 +1268,59 @@ async fn overquota() {
 }
 
 #[actix_rt::test]
+async fn heartbeat_checks_tokenserver_db_when_enabled() {
+    use tokenserver_db::mock::MockDbPool;
+
+    // (Tokenserver pool, expected HTTP status, expected `tokenserver_database`).
+    // `None` means that the key must be absent, which is different from a null value.
+    for (pool, status, tokenserver_database) in [
+        (None, StatusCode::OK, None),
+        (Some(MockDbPool::new()), StatusCode::OK, Some(json!("Ok"))),
+        (
+            Some(MockDbPool::unavailable()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!("Unknown")),
+        ),
+        (
+            Some(MockDbPool::with_failing_check()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!("Unknown")),
+        ),
+    ] {
+        let settings = get_test_settings();
+        let state = get_test_state(&settings).await;
+        let metrics = state.metrics.clone();
+        let tokenserver_state = pool.map(|pool| {
+            tokenserver::handlers::tests::make_state_with_db_pool(vec![], Box::new(pool))
+        });
+        let app = test::init_service(build_app!(
+            state,
+            tokenserver_state.clone(),
+            Arc::clone(&SECRETS),
+            build_cors(&settings),
+            metrics
+        ))
+        .await;
+
+        let req = create_request(http::Method::GET, "/__heartbeat__", None, None).to_request();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), status);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body["database"], "Ok");
+        assert_eq!(
+            body.get("tokenserver_database"),
+            tokenserver_database.as_ref()
+        );
+        let expected = if status == StatusCode::OK {
+            "Ok"
+        } else {
+            "Err"
+        };
+        assert_eq!(body["status"], expected);
+    }
+}
+
+#[actix_rt::test]
 async fn lbheartbeat_max_pool_size_check() {
     let mut settings = get_test_settings();
     settings.syncstorage.database_pool_max_size = 10;
@@ -1314,42 +1400,21 @@ async fn lbheartbeat_ttl_check() {
 
 #[actix_rt::test]
 async fn error_endpoint_logging_check() {
-    use slog::Drain as _;
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
     temp_env::async_with_vars(
         [("SENTRY_DSN", None::<&str>), ("RUST_BACKTRACE", Some("1"))],
         async {
             let app = init_app!().await;
 
-            struct CaptureDrain(Arc<Mutex<Vec<u8>>>);
-            impl slog::Drain for CaptureDrain {
-                type Ok = ();
-                type Err = std::io::Error;
-
-                fn log(
-                    &self,
-                    record: &slog::Record<'_>,
-                    _values: &slog::OwnedKVList,
-                ) -> Result<Self::Ok, Self::Err> {
-                    let mut buf = self.0.lock().unwrap();
-                    writeln!(buf, "{}", record.msg())?;
-                    Ok(())
-                }
-            }
-
-            let buffer = Arc::new(Mutex::new(Vec::new()));
-            let drain = CaptureDrain(buffer.clone()).fuse();
-            let logger = slog::Logger::root(drain, slog::o!());
-            let _guard = slog_scope::set_global_logger(logger);
+            let capture = crate::logging::capture::Capture::default();
+            let _guard =
+                tracing::subscriber::set_default(capture.subscriber(tracing::Level::ERROR));
 
             let req = test::TestRequest::get().uri("/__error__").to_request();
             let resp = test::call_service(&app, req).await;
 
             assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-            let log_msg = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            let log_msg = capture.lines().join("\n");
 
             assert!(
                 log_msg.contains("Oh Noes!"),
@@ -1372,6 +1437,15 @@ async fn put_bso_offloads_to_gcs() {
         // TODO: should be Spanner only (for now)
         return;
     }
+    let collection = uuid::Uuid::new_v4().simple().to_string();
+    let expected_id = {
+        let setup_state = get_test_state(&settings).await;
+        let mut db = setup_state.db_pool.get().await.unwrap();
+        db.begin(true).await.unwrap();
+        let id = db.create_collection(&collection).await.unwrap();
+        db.commit().await.unwrap();
+        id
+    };
 
     // Mock GCS: match the JSON multipart upload to bsos's bucket. The matcher
     // inspects the multipart body for `committed=false` metadata and a
@@ -1382,9 +1456,14 @@ async fn put_bso_offloads_to_gcs() {
         Expectation::matching(all_of![
             request::method_path("POST", "/upload/storage/v1/b/test-bucket/o"),
             request::query(url_decoded(contains(("uploadType", "multipart")))),
+            request::body(matches(format!(r#""collection_id"\s*:\s*"{expected_id}""#))),
             request::body(matches(r#""committed""#)),
             request::body(matches(r#""false""#)),
             request::body(matches(r#""customTime""#)),
+            request::query(url_decoded(contains((
+                "name",
+                matches(format!(r"^v1/[^/]+/{expected_id}/[0-9a-f]{{32}}$"))
+            )))),
         ])
         .respond_with(
             status_code(200)
@@ -1400,14 +1479,14 @@ async fn put_bso_offloads_to_gcs() {
     );
 
     settings.syncstorage.gcs_payload_bucket = Some("test-bucket".to_owned());
-    settings.syncstorage.gcs_payload_offload_collections = vec!["bookmarks".to_owned()];
+    settings.syncstorage.gcs_payload_offload_collections = vec![collection.to_owned()];
     settings.syncstorage.gcs_endpoint = Some(format!("http://{}", server.addr()));
 
     let app = init_app!(settings).await;
 
     let req = create_request(
         http::Method::PUT,
-        "/1.5/42/storage/bookmarks/wibble",
+        &format!("/1.5/42/storage/{collection}/wibble"),
         None,
         Some(json!({ "payload": "hello world" })),
     )
@@ -1441,6 +1520,69 @@ async fn put_bso_offloads_to_gcs() {
     );
 }
 
+#[cfg(feature = "spanner")]
+#[actix_rt::test]
+async fn put_and_post_create_missing_offload_collection() {
+    let mut settings = get_test_settings();
+    let collection = uuid::Uuid::new_v4().simple().to_string();
+    let mut server = Server::run();
+    // `id` is a regex for the collection id in the object name.
+    let upload = |id: &str| {
+        Expectation::matching(all_of![
+            request::method_path("POST", "/upload/storage/v1/b/test-bucket/o"),
+            request::query(url_decoded(contains((
+                "name",
+                matches(format!(r"^v1/[^/]+/{id}/[0-9a-f]{{32}}$"))
+            )))),
+        ])
+        .respond_with(
+            status_code(200)
+                .append_header("content-type", "application/json")
+                .body(json!({ "name": "test-object", "bucket": "test-bucket" }).to_string()),
+        )
+    };
+
+    settings.syncstorage.gcs_payload_bucket = Some("test-bucket".to_owned());
+    settings.syncstorage.gcs_payload_offload_collections = vec![collection.clone()];
+    settings.syncstorage.gcs_endpoint = Some(format!("http://{}", server.addr()));
+
+    let state = get_test_state(&settings).await;
+    let pool = state.db_pool.clone();
+    let app = init_app!(settings, state).await;
+
+    // The collection has no row, so the PUT creates it.
+    server.expect(upload(r"\d+"));
+    let req = create_request(
+        http::Method::PUT,
+        &format!("/1.5/42/storage/{collection}/wibble"),
+        None,
+        Some(json!({ "payload": "hello world" })),
+    )
+    .to_request();
+    let resp = app.call(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    server.verify_and_clear();
+
+    // Read the id from the table: the PUT also put it in the cache.
+    let id = {
+        let mut db = pool.get().await.unwrap();
+        db.clear_coll_cache().await.unwrap();
+        db.get_collection_id(&collection).await.unwrap()
+    };
+
+    // The POST must put the same id in the object name.
+    server.expect(upload(&id.to_string()));
+    let req = create_request(
+        http::Method::POST,
+        &format!("/1.5/42/storage/{collection}"),
+        None,
+        Some(json!([{ "id": "wibble", "payload": "hello world" }])),
+    )
+    .to_request();
+    let resp = app.call(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 #[actix_rt::test]
 async fn post_collection_offloads_to_gcs() {
     let mut settings = get_test_settings();
@@ -1457,9 +1599,14 @@ async fn post_collection_offloads_to_gcs() {
         Expectation::matching(all_of![
             request::method_path("POST", "/upload/storage/v1/b/test-bucket/o"),
             request::query(url_decoded(contains(("uploadType", "multipart")))),
+            request::body(matches(r#""collection_id"\s*:\s*"7""#)),
             request::body(matches(r#""committed""#)),
             request::body(matches(r#""false""#)),
             request::body(matches(r#""customTime""#)),
+            request::query(url_decoded(contains((
+                "name",
+                matches(r"^v1/[^/]+/7/[0-9a-f]{32}$")
+            )))),
         ])
         .times(BSO_COUNT)
         .respond_with(

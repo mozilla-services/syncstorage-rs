@@ -56,7 +56,7 @@ pub struct Settings {
     pub node_type: NodeType,
     /// The label to be used when reporting Metrics.
     pub statsd_label: String,
-    /// Whether or not to run the Tokenserver migrations upon startup.
+    /// Whether or not to run the Tokenserver migrations upon startup. Defaults to true.
     pub run_migrations: bool,
     /// The database ID of the Spanner node.
     pub spanner_node_id: Option<i32>,
@@ -89,21 +89,23 @@ pub struct Settings {
     /// Whether to enable the FxA-triggered syncstorage data deletion endpoint.
     /// Defaults to false: the route is not registered at all when disabled.
     pub fxa_delete_data_enabled: bool,
-    /// The `aud` of delete assertions accepted on the data deletion endpoint.
+    /// The `aud` required on tokenserver-admin assertions.
     ///
-    /// This is the main thing keeping a delete assertion distinguishable from
-    /// the other FxA-signed credentials tokenserver accepts, so it must not
-    /// equal `fxa_webhook_set_client_id` or `fxa_oauth_server_url`; startup
-    /// refuses if it does.
-    pub fxa_delete_data_audience: Option<String>,
-    /// The `iss` of delete assertions.
+    /// Identifies this service. Together with `typ` it keeps these assertions
+    /// distinguishable from the other FxA-signed credentials tokenserver
+    /// accepts, so it must not equal `fxa_webhook_set_client_id` or
+    /// `fxa_oauth_server_url`; startup refuses if it does.
+    ///
+    /// Defaults to "urn:mozilla:fxa:tokenserver".
+    pub fxa_admin_audience: String,
+    /// The `iss` required on tokenserver-admin assertions.
     ///
     /// Normally the same value as `fxa_webhook_set_issuer`, but declared
     /// separately: that one is `None` whenever the webhook is disabled, and
     /// coupling two independently-flagged features produces a confusing boot
     /// failure. Note `iss` separates nothing on its own — all three FxA
     /// credential types share it.
-    pub fxa_delete_data_issuer: Option<String>,
+    pub fxa_admin_issuer: Option<String>,
     /// The timeout to be used when asking a storage node to delete user data.
     pub fxa_delete_data_request_timeout: u64,
     /// Whether new users may register to the Tokenserver.
@@ -173,7 +175,7 @@ impl Default for Settings {
             node_capacity_release_rate: None,
             node_type: NodeType::Spanner,
             statsd_label: "syncstorage.tokenserver".to_owned(),
-            run_migrations: cfg!(test),
+            run_migrations: true,
             spanner_node_id: None,
             additional_blocking_threads_for_fxa_requests: Some(1),
             token_duration: 3600,
@@ -184,8 +186,8 @@ impl Default for Settings {
             fxa_webhook_set_client_id: None,
             fxa_webhook_set_issuer: None,
             fxa_delete_data_enabled: false,
-            fxa_delete_data_audience: None,
-            fxa_delete_data_issuer: None,
+            fxa_admin_audience: "urn:mozilla:fxa:tokenserver".to_owned(),
+            fxa_admin_issuer: None,
             fxa_delete_data_request_timeout: 30,
             allow_new_users: true,
             last_seen_enabled: false,

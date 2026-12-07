@@ -331,9 +331,9 @@ jobs:
       # cargo-llvm-cov installs below. dpkg, cargo, and curl use independent
       # locks, so there is no contention. A `wait-all` barrier (added before the
       # DB is created) guarantees the client is present before it is used.
-      - name: Install PostgreSQL client
+      - name: Install PostgreSQL client and development headers
         background: true
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client libpq-dev
 
       - name: Create version.json
         run: |
@@ -378,19 +378,26 @@ jobs:
         run: |
           PGPASSWORD=test psql -U test -h 127.0.0.1 -d syncstorage -c 'CREATE DATABASE tokenserver;'
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
       - name: Install Poetry
         run: pip3 install poetry
 
       - name: Install Python dependencies
-        run: |
-          poetry install --no-interaction --no-ansi
-          echo "PYTHONPATH=$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" >> "$GITHUB_ENV"
+        run: poetry install --no-interaction --no-ansi
 
       - name: Run unit tests with coverage
-        run: make postgres_test_with_coverage
+        run: |
+          export PYTHONPATH="$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          make postgres_test_with_coverage
 
       - name: Run unit tests with coverage (quota enforced)
-        run: make postgres_test_with_coverage
+        run: |
+          export PYTHONPATH="$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          make postgres_test_with_coverage
         env:
           SYNC_SYNCSTORAGE__ENFORCE_QUOTA: 1
 
@@ -403,8 +410,23 @@ jobs:
         env:
           SYNC_SYNCSTORAGE__DATABASE_URL: postgresql://test:test@127.0.0.1/syncstorage
 
+      - name: Install Tokenserver test dependencies
+        run: poetry -C tools/tokenserver install --only main --no-interaction --no-ansi
+
+      - name: Install Diesel CLI
+        run: cargo install diesel_cli --locked --no-default-features --features postgres
+
+      # Rust test transactions roll back PostgreSQL schema changes.
+      - name: Initialize Tokenserver schema for Python tests
+        run: >-
+          diesel migration run --database-url="$SYNC_TOKENSERVER__DATABASE_URL"
+          --migration-dir=tokenserver-postgres/migrations
+
+      - name: Run Tokenserver unit tests
+        run: make run_tokenserver_unit_tests TOKENSERVER_TEST_BACKEND=postgres
+
       - name: Publish Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: Postgres Unit Tests
@@ -533,7 +555,7 @@ jobs:
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: Postgres E2E Tests
@@ -575,7 +597,7 @@ jobs:
 
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: password
           MYSQL_USER: test
@@ -678,24 +700,37 @@ jobs:
         if: steps.cache-cargo-llvm-cov-mysql.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-llvm-cov
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
       - name: Install Poetry
         run: pip3 install poetry
 
       - name: Install Python dependencies
-        run: |
-          poetry install --no-interaction --no-ansi
-          echo "PYTHONPATH=$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" >> "$GITHUB_ENV"
+        run: poetry install --no-interaction --no-ansi
 
       - name: Run unit tests with coverage
-        run: make test_with_coverage
+        run: |
+          export PYTHONPATH="$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          make test_with_coverage
 
       - name: Run unit tests with coverage (quota enforced)
-        run: make test_with_coverage
+        run: |
+          export PYTHONPATH="$(poetry run python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          make test_with_coverage
         env:
           SYNC_SYNCSTORAGE__ENFORCE_QUOTA: 1
 
+      - name: Install Tokenserver test dependencies
+        run: poetry -C tools/tokenserver install --only main --no-interaction --no-ansi
+
+      - name: Run Tokenserver unit tests
+        run: make run_tokenserver_unit_tests TOKENSERVER_TEST_BACKEND=mysql
+
       - name: Publish Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: MySQL Unit Tests
@@ -825,7 +860,7 @@ jobs:
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: MySQL E2E Tests
@@ -874,7 +909,7 @@ jobs:
           - 9020:9020
 
       mysql:
-        image: mysql:8.0
+        image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: password
           MYSQL_USER: test
@@ -1021,7 +1056,7 @@ jobs:
         run: make spanner_test_with_coverage
 
       - name: Publish Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: Spanner Unit Tests
@@ -1151,7 +1186,7 @@ jobs:
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: Spanner E2E Tests
@@ -1220,7 +1255,7 @@ jobs:
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@b94dfe179d7ff66342276f4bd6b82c3c0f659f52
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
         if: always()
         with:
           name: Reconciliation E2E Tests

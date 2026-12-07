@@ -20,5 +20,6 @@
 1. Enter the \<version> number for `Tag version`.
 1. Copy and paste the most recent change set from `CHANGELOG.md` into the release description, omitting the top 2 lines (the name and version)
 1. Once your PR merges, click [Publish Release] on the [GitHub release](https://github.com/mozilla-services/syncstorage-rs/releases) page.
+1. The new release should deploy to STAGE automatically (ArgoCD auto sync is enabled) once its image has been published, which is triggered by the tag push above. Verify that the rollout succeeded, e.g. via the deployment notification in the slack bots channel or by checking that `https://sync-us-west1-g.sync.services.allizom.org/__version__` reports `<version>`. If not, investigate and resolve any failures.
 
-Sync server is automatically deployed to STAGE, however QA may need to be notified if testing is required. Once QA signs off, then a bug should be filed to promote the server to PRODUCTION.
+QA may need to be notified if testing is required. Once QA signs off, then a bug should be filed to promote the server to PRODUCTION.
