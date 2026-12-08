@@ -45,7 +45,8 @@ RUN set -eux; \
     (cd tools/payload-reconciler && /opt/poetry/bin/poetry export --no-interaction \
         --without dev --without-hashes -o /tmp/requirements-reconciler.txt); \
     for f in root integration tokenserver reconciler; do \
-        pip3 install --break-system-packages --no-cache-dir -r "/tmp/requirements-$f.txt"; \
+        pip3 install --break-system-packages --ignore-installed --no-cache-dir \
+            -r "/tmp/requirements-$f.txt"; \
     done
 
 # Fetch every crate, then stay offline so nothing later tries the network.
