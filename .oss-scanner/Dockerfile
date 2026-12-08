@@ -7,10 +7,13 @@
 FROM docker.io/library/rust:1.98.1-trixie
 
 # Two full builds with full debug info outgrow the disk; line tables keep
-# file:line in backtraces at about half the size.
+# file:line in backtraces at about half the size. lld and a cap on parallel
+# jobs keep the links inside the scanner's 8 GB of memory.
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_TERM_COLOR=never \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+    CARGO_BUILD_RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
+    CARGO_BUILD_JOBS=4 \
     RUST_BACKTRACE=1
 
 # cmake builds grpcio-sys for the Spanner backend. libmariadb and libpq are the
@@ -18,7 +21,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # feature, which embeds Python to verify FxA OAuth tokens with PyFxA.
 # mariadb-server lets the MySQL unit tests and a local server run offline.
 RUN apt-get -q update && apt-get -q install -y --no-install-recommends \
-        cmake pkg-config libssl-dev libmariadb-dev-compat libpq-dev \
+        cmake lld pkg-config libssl-dev libmariadb-dev-compat libpq-dev \
         python3 python3-dev python3-pip python3-venv \
         mariadb-server mariadb-client curl jq \
     && rm -rf /var/lib/apt/lists/*
