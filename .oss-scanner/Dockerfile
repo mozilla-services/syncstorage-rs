@@ -6,8 +6,11 @@
 # RUST_VER: keep in step with rust-version in Cargo.toml.
 FROM docker.io/library/rust:1.98.1-trixie
 
+# Two full builds with full debug info outgrow the disk; line tables keep
+# file:line in backtraces at about half the size.
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_TERM_COLOR=never \
+    CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     RUST_BACKTRACE=1
 
 # cmake builds grpcio-sys for the Spanner backend. libmariadb and libpq are the
