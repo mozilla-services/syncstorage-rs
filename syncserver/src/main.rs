@@ -30,7 +30,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .and_then(|d| d.deserialize())
         .unwrap_or_else(|e| e.exit());
     let settings = Settings::with_env_and_config_file(args.flag_config.as_deref())?;
-    init_logging(!settings.human_logs).expect("Logging failed to initialize");
+    init_logging(!settings.human_logs);
     debug!("Starting up...");
 
     // Set SENTRY_DSN environment variable to enable Sentry.

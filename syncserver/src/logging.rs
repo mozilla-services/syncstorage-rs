@@ -11,8 +11,6 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::os::linux::fs::MetadataExt;
 
-use crate::error::ApiResult;
-
 use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_log::AsLog;
 use tracing_subscriber::{
@@ -140,8 +138,8 @@ pub fn dropped_lines() -> u64 {
 
 /// Installs the global tracing subscriber: MozLog JSON on stdout, or human-readable lines on
 /// stderr (or journald), filtered by `RUST_LOG`. Only the first call does anything (tests call
-/// `init_logging` repeatedly).
-fn init_tracing(json: bool) {
+/// it repeatedly).
+pub fn init_logging(json: bool) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         let hostname = json.then(hostname);
@@ -173,11 +171,6 @@ fn init_tracing(json: bool) {
             }
         }
     });
-}
-
-pub fn init_logging(json: bool) -> ApiResult<()> {
-    init_tracing(json);
-    Ok(())
 }
 
 /// Stops the tracing writer. Dropping its guard flushes the queue for up to about a second; that
