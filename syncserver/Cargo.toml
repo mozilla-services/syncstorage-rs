@@ -26,17 +26,11 @@ sentry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-slog.workspace = true
-slog-async.workspace = true
-slog-envlogger.workspace = true
-slog-mozlog-json.workspace = true
-slog-scope.workspace = true
-slog-stdlog.workspace = true
-slog-term.workspace = true
 hmac.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
+tracing-log.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
@@ -78,7 +72,6 @@ temp-env.workspace = true
 tokenserver-auth = { path = "../tokenserver-auth", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-slog-journald = "3.0.0"
 tracing-journald = "0.3"
 
 [features]
