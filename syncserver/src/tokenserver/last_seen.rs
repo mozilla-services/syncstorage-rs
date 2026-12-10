@@ -2111,7 +2111,7 @@ mod tests {
     fn test_row_logs_reach_the_test_subscriber_after_server_logging_starts() {
         // server::test::init_app! installs the global subscriber; the tests' own subscribers
         // must still see the row logs.
-        crate::logging::init_logging(false).unwrap();
+        crate::logging::init_logging(false);
         test_upload_drops_and_logs_rows_after_retries();
         test_deadline_abandons_logs_and_reports_every_row();
     }
