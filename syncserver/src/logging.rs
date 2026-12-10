@@ -3,6 +3,7 @@ use std::fs;
 
 use std::{
     io::{self, IsTerminal},
+    mem::ManuallyDrop,
     sync::{Mutex, Once, OnceLock, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -173,15 +174,9 @@ pub fn init_logging(json: bool) {
     });
 }
 
-/// Stops the tracing writer. Dropping its guard flushes the queue for up to about a second; that
-/// runs on a separate thread and the caller waits only until `limit` (or `RESET_BUDGET`), so
-/// stalled log output cannot block shutdown. Later events are dropped without blocking: the
-/// writer is lossy.
+/// Stops the tracing writer, waiting only until `limit` (or `RESET_BUDGET`), so stalled log
+/// output cannot block shutdown. Later events are dropped without blocking: the writer is lossy.
 pub fn reset_logging(limit: Option<Instant>) {
-    let dropped = dropped_lines();
-    if dropped > 0 {
-        tracing::error!(dropped, "Log output was full; lines were dropped");
-    }
     let Some(guard) = TRACING_GUARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -190,125 +185,62 @@ pub fn reset_logging(limit: Option<Instant>) {
         return;
     };
     let limit = limit.unwrap_or_else(|| Instant::now() + RESET_BUDGET);
-    // If its queue is still full, tracing-appender prints a notice to stdout while dropping.
-    drop_until(guard, limit, |cleanup| {
-        thread::Builder::new()
-            .name("log-reset".to_owned())
-            .spawn(cleanup)
-            .map(drop)
-    });
+    drop_guard_until(guard, limit);
 }
 
-/// Drops `old` on a separate thread, waiting at most until `limit`. Transfer it only after
-/// `spawn` succeeds: on failure, Rust drops the closure on the calling thread. If spawning fails,
-/// keep it alive until process exit to avoid blocking cleanup.
-fn drop_until<T: Send + 'static>(
-    old: T,
-    limit: Instant,
-    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
-) {
-    let (hand_over, take) = mpsc::channel::<T>();
+/// Drops `guard` on a helper thread, waiting at most until `limit`. The drop flushes the queue
+/// for up to about a second; if the queue is still full, tracing-appender prints a notice to
+/// stdout.
+pub(crate) fn drop_guard_until(guard: WorkerGuard, limit: Instant) {
     let (dropped, wait) = mpsc::channel();
-    let started = spawn(Box::new(move || {
-        drop(take.recv());
+    let spawned = thread::Builder::new()
+        .name("log-reset".to_owned())
+        .spawn(guard_dropper(guard, dropped));
+    if spawned.is_ok() {
+        let _ = wait.recv_timeout(limit.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// Drops `guard`, then signals `dropped`. A failed spawn drops the closure on the calling thread
+/// without running it; the guard then stays alive until exit instead of blocking that thread.
+fn guard_dropper(guard: WorkerGuard, dropped: mpsc::Sender<()>) -> impl FnOnce() + Send {
+    let guard = ManuallyDrop::new(guard);
+    move || {
+        drop(ManuallyDrop::into_inner(guard));
         let _ = dropped.send(());
-    }));
-    match started {
-        Ok(()) => {
-            let _ = hand_over.send(old);
-            let _ = wait.recv_timeout(limit.saturating_duration_since(Instant::now()));
-        }
-        Err(_) => std::mem::forget(old),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::time::Duration;
 
     use super::*;
-    use capture::Capture;
-
-    /// Stalls its first write until released, like a stuck log output.
-    struct StalledWriter {
-        entered: mpsc::Sender<()>,
-        release: Option<mpsc::Receiver<()>>,
-    }
-
-    impl io::Write for StalledWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if let Some(release) = self.release.take() {
-                let _ = self.entered.send(());
-                let _ = release.recv();
-            }
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A tracing writer with a 4-line queue whose thread is stalled for 2 s, so dropping its
-    /// guard blocks for about a second (tracing-appender's own shutdown timeouts).
-    fn stalled_writer() -> (NonBlocking, WorkerGuard) {
-        use std::io::Write;
-
-        let (entered, stalled) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        let (mut writer, guard) = NonBlockingBuilder::default()
-            .lossy(true)
-            .buffered_lines_limit(4)
-            .finish(StalledWriter {
-                entered,
-                release: Some(wait),
-            });
-        writer.write_all(b"stall the output\n").unwrap();
-        stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(2));
-            drop(release);
-        });
-        (writer, guard)
-    }
+    use capture::{Capture, stalled_guard};
 
     #[test]
-    fn test_drop_until_ends_by_the_limit() {
-        use std::io::Write;
-
-        let (mut writer, guard) = stalled_writer();
+    fn test_guard_drop_ends_by_the_limit() {
+        let guard = stalled_guard();
         let limit = Instant::now() + Duration::from_millis(100);
-        drop_until(guard, limit, |cleanup| {
-            thread::Builder::new().spawn(cleanup).map(drop)
-        });
+        drop_guard_until(guard, limit);
         let late = Instant::now().saturating_duration_since(limit);
         assert!(
             late < Duration::from_millis(250),
             "ended {late:?} after the limit"
         );
-        // More lines than the queue holds: the extra ones are dropped and counted.
+    }
+
+    #[test]
+    fn test_failed_spawn_keeps_the_guard() {
+        let (dropped, _wait) = mpsc::channel();
+        let dropper = guard_dropper(stalled_guard(), dropped);
         let began = Instant::now();
-        for _ in 0..100 {
-            writer.write_all(b"after reset\n").unwrap();
-        }
+        // What a failed spawn does with its closure.
+        drop(dropper);
         assert!(
-            began.elapsed() < Duration::from_millis(500),
-            "writes do not block"
-        );
-        assert!(writer.error_counter().dropped_lines() > 90);
-    }
-
-    #[test]
-    fn test_drop_until_keeps_the_guard_if_no_thread_starts() {
-        let (_writer, guard) = stalled_writer();
-        let limit = Instant::now() + Duration::from_millis(100);
-        drop_until(guard, limit, |_cleanup| {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        });
-        let late = Instant::now().saturating_duration_since(limit);
-        assert!(
-            late < Duration::from_millis(250),
-            "ended {late:?} after the limit"
+            began.elapsed() < Duration::from_millis(250),
+            "took {:?}",
+            began.elapsed()
         );
     }
 

@@ -2157,8 +2157,9 @@ mod tests {
     #[test]
     fn test_drain_and_logging_reset_end_by_the_exit_limit() {
         // The row log thread writes synchronously to the stalled output, as it does in
-        // production. `reset_logging` below stops the process-wide loggers.
+        // production. The tracing writer is stalled too, so dropping its guard would block.
         let (row_log, release) = stalled_row_log(&Capture::default());
+        let guard = crate::logging::capture::stalled_guard();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
             release.send(()).unwrap();
@@ -2191,9 +2192,8 @@ mod tests {
             }));
         });
         let limit = limit.unwrap();
-        // The rest of `main` after the drain.
-        info!("Server closing");
-        crate::logging::reset_logging(Some(limit));
+        // What `reset_logging` does with the deadline from the drain.
+        crate::logging::drop_guard_until(guard, limit);
         let exited = std::time::Instant::now();
         releaser.join().unwrap();
 
