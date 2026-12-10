@@ -161,6 +161,9 @@ pub fn init_logging(json: bool) {
         let filter = env_filter();
         let max_level = filter.max_level_hint().unwrap_or(LevelFilter::TRACE);
         let subscriber = tracing_subscriber::registry().with(filter).with(output);
+        // Installed by hand, not with `try_init`: that also installs `LogTracer`, and if a `log`
+        // logger is already set it fails after setting the global default, losing the writer
+        // guard.
         if tracing::subscriber::set_global_default(subscriber).is_ok() {
             if let Some((guard, dropped)) = writer {
                 *TRACING_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
