@@ -11,6 +11,7 @@ use std::fmt;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use tracing::{Event, Level, Subscriber, field::Field, field::Visit};
+use tracing_log::NormalizeEvent;
 use tracing_subscriber::{
     field::RecordFields,
     fmt::{
@@ -88,17 +89,24 @@ where
     }
 }
 
-/// An event's fields: tracing's `message` as `msg`, then every other field in order. The `log.*`
-/// fields `tracing-log` adds to `log` crate records are metadata and are left out.
+/// The metadata fields `tracing-log` adds to `log` crate records.
+const LOG_METADATA: [&str; 4] = ["log.target", "log.module_path", "log.file", "log.line"];
+
+/// An event's fields: tracing's `message` as `msg`, then every other field in order. For `log`
+/// crate records, the metadata fields `tracing-log` adds are left out.
 #[derive(Default)]
 struct EventFields {
     msg: Option<String>,
+    from_log: bool,
     fields: Vec<(&'static str, Value)>,
 }
 
 impl From<&Event<'_>> for EventFields {
     fn from(event: &Event<'_>) -> Self {
-        let mut fields = Self::default();
+        let mut fields = Self {
+            from_log: event.is_log(),
+            ..Self::default()
+        };
         event.record(&mut fields);
         fields
     }
@@ -109,7 +117,7 @@ impl EventFields {
         // `msg` holds the message, so a field with that name would repeat the key.
         let name = match field.name() {
             "msg" => "msg_field",
-            name if name.starts_with("log.") => return,
+            name if self.from_log && LOG_METADATA.contains(&name) => return,
             name => name,
         };
         self.fields.push((name, value));
@@ -201,7 +209,8 @@ impl Visit for HumanVisitor<'_, '_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if self.result.is_err() || field.name().starts_with("log.") {
+        // Only the field names are visible here, not the event, so skip the exact metadata names.
+        if self.result.is_err() || LOG_METADATA.contains(&field.name()) {
             return;
         }
         let space = if std::mem::take(&mut self.first) {

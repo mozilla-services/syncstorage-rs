@@ -168,7 +168,9 @@ fn init_tracing(json: bool) {
                 let _ = DROPPED_LINES.set(dropped);
             }
             // `log` crate records, mostly from dependencies, go to the same subscriber.
-            let _ = tracing_log::LogTracer::init_with_filter(max_level.as_log());
+            if let Err(e) = tracing_log::LogTracer::init_with_filter(max_level.as_log()) {
+                tracing::warn!(error = %e, "log crate records won't be logged");
+            }
         }
     });
 }
@@ -486,5 +488,18 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["Severity"], 4);
         assert_eq!(lines[0]["Fields"], serde_json::json!({"msg": "from log"}));
+    }
+
+    #[test]
+    fn test_native_log_named_fields_are_kept() {
+        let capture = Capture::default();
+        tracing::subscriber::with_default(json_subscriber("info", &capture), || {
+            tracing::info!(log.offset = 5, log.target = "x", "rotated");
+        });
+        let lines = capture.json();
+        assert_eq!(
+            lines[0]["Fields"],
+            serde_json::json!({"msg": "rotated", "log.offset": 5, "log.target": "x"})
+        );
     }
 }
