@@ -199,7 +199,7 @@ macro_rules! init_app {
     };
     ($settings:expr) => {
         async {
-            crate::logging::init_logging(false).unwrap();
+            crate::logging::init_logging(false);
             let state = get_test_state(&$settings).await;
             init_app!($settings, state).await
         }
@@ -714,7 +714,7 @@ mod collection_deletion_confirmation {
 
     #[actix_rt::test]
     async fn collection_deletion_metrics() {
-        crate::logging::init_logging(false).unwrap();
+        crate::logging::init_logging(false);
         for require_confirmation in [false, true] {
             let mut settings = get_test_settings();
             settings.syncstorage.require_collection_delete_confirmation = require_confirmation;
@@ -1695,7 +1695,7 @@ fn limits_json_omits_collections_when_none_overridden() {
 
 #[actix_rt::test]
 async fn request_duration_is_emitted_for_requests_rejected_before_routing() {
-    crate::logging::init_logging(false).unwrap();
+    crate::logging::init_logging(false);
     let settings = get_test_settings();
     let mut state = get_test_state(&settings).await;
     let (recorded, sink) = SpyMetricSink::new();

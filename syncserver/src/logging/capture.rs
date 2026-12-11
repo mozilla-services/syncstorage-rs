@@ -1,11 +1,14 @@
 //! Captures formatted log output in memory, for tests.
 
 use std::{
-    io,
-    sync::{Arc, Mutex},
+    io::{self, Write},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
 use tracing::{Level, Subscriber};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::mozlog::HumanFields;
@@ -30,6 +33,44 @@ impl<'a> MakeWriter<'a> for Capture {
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
+}
+
+/// Stalls its first write until released, like a stuck log output.
+struct StalledWriter {
+    entered: mpsc::Sender<()>,
+    release: Option<mpsc::Receiver<()>>,
+}
+
+impl io::Write for StalledWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(release) = self.release.take() {
+            let _ = self.entered.send(());
+            let _ = release.recv();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The guard of a tracing writer whose output is stalled for 2 s, so dropping it blocks for about
+/// a second (tracing-appender's own shutdown timeout).
+pub fn stalled_guard() -> WorkerGuard {
+    let (entered, stalled) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (mut writer, guard) = tracing_appender::non_blocking(StalledWriter {
+        entered,
+        release: Some(wait),
+    });
+    writer.write_all(b"stall the output\n").unwrap();
+    stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        drop(release);
+    });
+    guard
 }
 
 /// A subscriber that writes events at `level` and above as `message key=value` lines.

@@ -13,6 +13,6 @@ fn row_log_requires_init_logging() {
         .expect("an error");
     assert_eq!(err.to_string(), "Row logger requires init_logging");
 
-    init_logging(false).unwrap();
+    init_logging(false);
     assert!(RowLog::spawn(row_write_failures(), None).is_ok());
 }
