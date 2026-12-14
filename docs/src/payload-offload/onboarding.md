@@ -93,36 +93,100 @@ every pod is on the new config.
 
 ## Offboarding a collection
 
-**Do not remove a collection from
-`SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` until its GCS objects are
-gone.**
+**Offboarding is experimental.** The intent is that a collection, once
+offloaded, stays offloaded -- that is what the rest of the design assumes.
+This is written down because the need could still arise, say a problem with
+the bucket, the reconciler, or the collection's shape, not because taking a
+collection back out is a routine operation.
 
-`SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` picks which writes reach
-the `payload_link_changes` change stream: writes to any collection outside the
-list are excluded from it, because such collections hold no `payload_link` and
-their change records would only be discarded by the reconciler.
+**Do not re-enable transaction exclusion until the collection's GCS objects
+are gone.**
 
-A collection that was offloaded keeps its `payload_link` rows after the name is
-removed from the list. From the moment it leaves the list, its deletes stop
-producing change records, the reconciler never learns of them, and every one of
-its remaining GCS objects is orphaned permanently -- the reconciler is the only
-thing that deletes them.
+`SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` does double duty: it
+decides both which collections off-load and which writes reach the
+`payload_link_changes` change stream. Those two cannot currently be separated,
+which is what makes offboarding awkward -- see
+[a separate tracking list](#future-work-a-separate-tracking-list) below.
 
-To offboard:
+A collection that was offloaded keeps its `payload_link` rows after the name
+leaves the list. From that moment its deletes stop producing change records,
+the reconciler never learns of them, and each of its remaining GCS objects is
+orphaned permanently -- the reconciler is the only thing that deletes a
+finalized object.
 
-1. Stop writes to the collection, or accept that new writes land inline.
-2. Remove the collection's `payload_link` rows (a delete of each BSO, or let
-   the row-deletion-policy TTL expire them) and wait for the reconciler to
-   delete the corresponding objects. Confirm the bucket prefix is empty.
-3. Only then remove the name from
-   `SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS` and deploy -- inside a
-   rollout window, as above. The generations disagree on the way out too, and
-   a collection drained in step 2 can still pick up fresh `payload_link` rows
-   from whichever pods have yet to be replaced.
+The way through is to keep the stream capturing everything for the whole
+drain, so the collection can leave the list while the reconciler still sees
+its writes:
 
-If a collection has already been removed prematurely, re-add it, drain it as
-above, then remove it again. Objects orphaned in the meantime have to be
-reconciled by hand against the `bsos`/`batch_bsos` rows.
+1. Disable transaction exclusion (`allow_txn_exclusion = false`, as above) and
+   leave it off for the whole of steps 2 and 3, not just the deploy. Every
+   step below depends on the reconciler still seeing this collection's writes
+   after it leaves the list.
+2. Remove the name from `SYNC_SYNCSTORAGE__GCS_PAYLOAD_OFFLOAD_COLLECTIONS`
+   and deploy. New writes now land inline, and an inline write nulls the row's
+   `payload_link` -- which the reconciler sees, and deletes the object that
+   link pointed at.
+3. Drain the rest. Ordinary client churn and the row-deletion-policy TTL
+   release most of it; force the remainder by deleting those BSOs or by
+   migrating them back inline, as below. Confirm no objects remain for the
+   collection. Object names are
+   `{prefix}/{fxa_uid}/{collection_id}/{uuid}`, so that check is a scan
+   filtered on the `collection_id` path component or the object's
+   `collection_id` metadata, not a single prefix listing. Objects written
+   before that naming shipped carry neither and have to be matched against
+   `bsos` / `batch_bsos` instead.
+4. Re-enable exclusion (`allow_txn_exclusion = true`). Only now is the
+   collection's absence from the list safe, because none of its rows hold a
+   `payload_link` whose removal needs reporting.
+
+Left to churn and TTL alone, step 3 takes as long as it takes every BSO in the
+collection to be rewritten or expire, and exclusion is off across the whole
+database for all of it. An offboard therefore forfeits the change stream's
+space saving until it finishes, which is a further reason to treat it as a
+last resort.
+
+A migration is what bounds that window: a job that reads each object from GCS
+and rewrites its row with `payload` set and `payload_link` NULL, which the
+reconciler sees as a release and deletes the object. `tools/spanner/` is the
+natural home for it. It needs GCS read plus Spanner write, and has to preserve
+the exactly-one-of invariant on `payload` / `payload_link` -- a row with both
+set, or neither, is rejected on read. Running it while exclusion is off (step
+1) is what makes its rewrites visible to the reconciler.
+
+A migration only works below the inline ceiling, though. `payload` is a
+Spanner `STRING(MAX)` column, capped at 2,621,440 bytes, which is also the
+default `max_record_payload_bytes`. A collection that raised that limit -- the
+`newtab-images` example above allows 20 MiB -- will hold objects too large to
+go back inline at all, and for those deletion or expiry is the only drain. A
+collection offloaded *because* its payloads are large is precisely the one a
+migration cannot fully rescue.
+
+If a collection was removed from the list while exclusion was on, it has been
+orphaning objects ever since. Disable exclusion immediately to stop the
+bleeding -- DDL only, no deploy -- then reconcile the already-orphaned objects
+by hand against `bsos` / `batch_bsos`. Re-adding the collection to the list
+does not recover objects whose rows are already gone.
+
+## Future work: a separate tracking list
+
+Both the rollout window and the awkward offboard above come from one setting
+answering two questions. A second setting -- every collection that has *ever*
+been offloaded, whose transactions stay visible to the change stream whether
+or not it is currently off-loading -- would separate them:
+
+- **Onboarding:** add the collection to the tracking list, let that roll out,
+  then add it to the offload list. No pod would ever exclude a collection
+  another pod is writing links for, so the rollout window stops being
+  necessary.
+- **Offboarding:** drop it from the offload list so writes go inline, drain
+  while the tracking list keeps the stream watching it, then drop it from the
+  tracking list. Exclusion stays on throughout, instead of being disabled
+  database-wide for the duration.
+
+The cost is a second list to keep correct: it has to be a superset of the
+offload list, and a name taken off it too early has exactly the consequences
+described above. This is not implemented. It is recorded here as the known fix
+if offboarding ever stops being hypothetical.
 
 See [Configuration](../config.md#syncstorage-payload-off-load) for all settings.
 

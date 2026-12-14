@@ -104,7 +104,8 @@ impl DbTransactionPool {
         // Get connection from pool
         let mut db = self.pool.get().await?;
 
-        // Set the transaction options/request options before begin
+        // Set the transaction/request options before begin as Spanner records
+        // them when initializing its transaction (no-op on other backends)
         if self.exclude_from_change_streams {
             // Exclude from the change stream (not an offloaded collection)
             db.set_exclude_from_change_streams();
