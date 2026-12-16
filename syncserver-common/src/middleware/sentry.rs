@@ -28,9 +28,26 @@ where
         .or_else(|| error.as_error::<E2>().map(|e| e as &dyn ReportableError))
 }
 
+/// The metrics client for a reportable error: errors of the second type use
+/// the second client when one is set, so they keep their own statsd prefix.
+fn metrics_for<'a, E>(
+    error: &Error,
+    metrics: &'a StatsdClient,
+    second_metrics: Option<&'a StatsdClient>,
+) -> &'a StatsdClient
+where
+    E: actix_web::ResponseError + 'static,
+{
+    match second_metrics {
+        Some(second) if error.as_error::<E>().is_none() => second,
+        _ => metrics,
+    }
+}
+
 #[derive(Clone)]
 pub struct SentryWrapper<E, E2 = E> {
     metrics: Arc<StatsdClient>,
+    second_metrics: Option<Arc<StatsdClient>>,
     phantom: PhantomData<(E, E2)>,
     sentry_enabled: bool,
     backtrace_enabled: bool,
@@ -43,10 +60,18 @@ impl<E, E2> SentryWrapper<E, E2> {
 
         Self {
             metrics,
+            second_metrics: None,
             phantom: PhantomData,
             sentry_enabled,
             backtrace_enabled,
         }
+    }
+
+    /// Metrics client for errors of the second type, e.g. tokenserver's own
+    /// `syncstorage.tokenserver` prefix when tokenserver runs in this App.
+    pub fn with_second_metrics(mut self, second_metrics: Option<Arc<StatsdClient>>) -> Self {
+        self.second_metrics = second_metrics;
+        self
     }
 }
 
@@ -67,6 +92,7 @@ where
         ok(SentryWrapperMiddleware {
             service: Rc::new(RefCell::new(service)),
             metrics: self.metrics.clone(),
+            second_metrics: self.second_metrics.clone(),
             phantom: PhantomData,
             sentry_enabled: self.sentry_enabled,
             backtrace_enabled: self.backtrace_enabled,
@@ -78,6 +104,7 @@ where
 pub struct SentryWrapperMiddleware<S, E, E2 = E> {
     service: Rc<RefCell<S>>,
     metrics: Arc<StatsdClient>,
+    second_metrics: Option<Arc<StatsdClient>>,
     phantom: PhantomData<(E, E2)>,
     sentry_enabled: bool,
     backtrace_enabled: bool,
@@ -107,6 +134,7 @@ where
 
         // get the tag information
         let metrics = self.metrics.clone();
+        let second_metrics = self.second_metrics.clone();
         let sentry_enabled = self.sentry_enabled;
         let backtrace_enabled = self.backtrace_enabled;
         let tags = sreq.get_tags();
@@ -126,7 +154,10 @@ where
                             // but we may need that information to debug a production issue. We can
                             // add an info here, temporarily turn on info level debugging on a given server,
                             // capture it, and then turn it off before we run out of money.
-                            maybe_emit_metrics(&metrics, reportable_err);
+                            maybe_emit_metrics(
+                                metrics_for::<E>(&error, &metrics, second_metrics.as_deref()),
+                                reportable_err,
+                            );
                             debug!("Sentry: Not reporting error (service error): {:?}", error);
                             return Err(error);
                         }
@@ -154,7 +185,10 @@ where
                 if let Some(reportable_err) = reportable_err
                     && !reportable_err.is_sentry_event()
                 {
-                    maybe_emit_metrics(&metrics, reportable_err);
+                    maybe_emit_metrics(
+                        metrics_for::<E>(error, &metrics, second_metrics.as_deref()),
+                        reportable_err,
+                    );
                     debug!("Not reporting error (service error): {:?}", error);
                     return Ok(response);
                 }
@@ -415,8 +449,11 @@ fn resolved_backtrace(err: &dyn ReportableError) -> Option<Backtrace> {
 mod tests {
     use backtrace::Backtrace;
 
+    use cadence::{NopMetricSink, StatsdClient};
+
     use super::{
-        REDACTED_HEADER_VALUE, reportable, scrub_event_request_headers, sentry_header_value,
+        REDACTED_HEADER_VALUE, metrics_for, reportable, scrub_event_request_headers,
+        sentry_header_value,
     };
     use crate::ReportableError;
 
@@ -474,6 +511,23 @@ mod tests {
             .expect("SecondError should be found as the second type");
         assert!(!found.is_sentry_event());
         assert_eq!(found.metric_label(), Some("second.error"));
+    }
+
+    #[test]
+    fn metrics_for_uses_the_second_client_for_the_second_type() {
+        let first = StatsdClient::from_sink("first", NopMetricSink);
+        let second = StatsdClient::from_sink("second", NopMetricSink);
+
+        let error = actix_web::Error::from(SecondError);
+        let picked = metrics_for::<FirstError>(&error, &first, Some(&second));
+        assert!(std::ptr::eq(picked, &second));
+        // Without a second client, everything stays on the first
+        let picked = metrics_for::<FirstError>(&error, &first, None);
+        assert!(std::ptr::eq(picked, &first));
+
+        let error = actix_web::Error::from(FirstError);
+        let picked = metrics_for::<FirstError>(&error, &first, Some(&second));
+        assert!(std::ptr::eq(picked, &first));
     }
 
     #[test]

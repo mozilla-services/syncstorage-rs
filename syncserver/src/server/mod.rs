@@ -229,10 +229,18 @@ macro_rules! build_app {
             // These are our wrappers
             // Both error types: this App mounts syncstorage *and* potentially
             // tokenserver handlers.
-            .wrap(SentryWrapper::<
-                ApiError,
-                tokenserver_common::TokenserverError,
-            >::new($metrics.clone()))
+            .wrap(
+                SentryWrapper::<ApiError, tokenserver_common::TokenserverError>::new(
+                    $metrics.clone(),
+                )
+                // Tokenserver errors keep tokenserver's statsd prefix, as in the
+                // Tokenserver-only service
+                .with_second_metrics(
+                    $tokenserver_state
+                        .as_ref()
+                        .map(|s: &tokenserver::ServerState| s.metrics.clone()),
+                ),
+            )
             .wrap_fn(middleware::weave::set_weave_timestamp)
             .wrap_fn(tokenserver::logging::handle_request_log_line)
             .wrap_fn(middleware::rejectua::reject_user_agent)
