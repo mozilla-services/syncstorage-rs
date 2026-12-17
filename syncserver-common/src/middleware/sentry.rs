@@ -12,37 +12,79 @@ use sentry::{Hub, protocol::Event};
 
 use crate::{ReportableError, Taggable};
 
+/// Downcast an actix [`Error`] to whichever of the two error types matches.
+///
+/// Two types rather than one because a single App can mount more than one
+/// family of handlers: `build_app!` serves syncstorage (`ApiError`) and
+/// tokenserver (`TokenserverError`) from the same process.
+fn reportable<E, E2>(error: &Error) -> Option<&dyn ReportableError>
+where
+    E: ReportableError + actix_web::ResponseError + 'static,
+    E2: ReportableError + actix_web::ResponseError + 'static,
+{
+    error
+        .as_error::<E>()
+        .map(|e| e as &dyn ReportableError)
+        .or_else(|| error.as_error::<E2>().map(|e| e as &dyn ReportableError))
+}
+
+/// The metrics client for a reportable error: errors of the second type use
+/// the second client when one is set, so they keep their own statsd prefix.
+fn metrics_for<'a, E>(
+    error: &Error,
+    metrics: &'a StatsdClient,
+    second_metrics: Option<&'a StatsdClient>,
+) -> &'a StatsdClient
+where
+    E: actix_web::ResponseError + 'static,
+{
+    match second_metrics {
+        Some(second) if error.as_error::<E>().is_none() => second,
+        _ => metrics,
+    }
+}
+
 #[derive(Clone)]
-pub struct SentryWrapper<E> {
+pub struct SentryWrapper<E, E2 = E> {
     metrics: Arc<StatsdClient>,
-    phantom: PhantomData<E>,
+    second_metrics: Option<Arc<StatsdClient>>,
+    phantom: PhantomData<(E, E2)>,
     sentry_enabled: bool,
     backtrace_enabled: bool,
 }
 
-impl<E> SentryWrapper<E> {
+impl<E, E2> SentryWrapper<E, E2> {
     pub fn new(metrics: Arc<StatsdClient>) -> Self {
         let sentry_enabled = env::var("SENTRY_DSN").is_ok_and(|dsn| !dsn.is_empty());
         let backtrace_enabled = env::var("RUST_BACKTRACE").is_ok_and(|v| v == "1" || v == "full");
 
         Self {
             metrics,
+            second_metrics: None,
             phantom: PhantomData,
             sentry_enabled,
             backtrace_enabled,
         }
     }
+
+    /// Metrics client for errors of the second type, e.g. tokenserver's own
+    /// `syncstorage.tokenserver` prefix when tokenserver runs in this App.
+    pub fn with_second_metrics(mut self, second_metrics: Option<Arc<StatsdClient>>) -> Self {
+        self.second_metrics = second_metrics;
+        self
+    }
 }
 
-impl<S, B, E> Transform<S, ServiceRequest> for SentryWrapper<E>
+impl<S, B, E, E2> Transform<S, ServiceRequest> for SentryWrapper<E, E2>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error>,
     S::Future: 'static,
     E: ReportableError + actix_web::ResponseError + 'static,
+    E2: ReportableError + actix_web::ResponseError + 'static,
 {
     type Response = ServiceResponse<B>;
     type Error = Error;
-    type Transform = SentryWrapperMiddleware<S, E>;
+    type Transform = SentryWrapperMiddleware<S, E, E2>;
     type InitError = ();
     type Future = Ready<Result<Self::Transform, Self::InitError>>;
 
@@ -50,6 +92,7 @@ where
         ok(SentryWrapperMiddleware {
             service: Rc::new(RefCell::new(service)),
             metrics: self.metrics.clone(),
+            second_metrics: self.second_metrics.clone(),
             phantom: PhantomData,
             sentry_enabled: self.sentry_enabled,
             backtrace_enabled: self.backtrace_enabled,
@@ -58,19 +101,21 @@ where
 }
 
 #[derive(Debug)]
-pub struct SentryWrapperMiddleware<S, E> {
+pub struct SentryWrapperMiddleware<S, E, E2 = E> {
     service: Rc<RefCell<S>>,
     metrics: Arc<StatsdClient>,
-    phantom: PhantomData<E>,
+    second_metrics: Option<Arc<StatsdClient>>,
+    phantom: PhantomData<(E, E2)>,
     sentry_enabled: bool,
     backtrace_enabled: bool,
 }
 
-impl<S, B, E> Service<ServiceRequest> for SentryWrapperMiddleware<S, E>
+impl<S, B, E, E2> Service<ServiceRequest> for SentryWrapperMiddleware<S, E, E2>
 where
     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = Error>,
     S::Future: 'static,
     E: ReportableError + actix_web::ResponseError + 'static,
+    E2: ReportableError + actix_web::ResponseError + 'static,
 {
     type Response = ServiceResponse<B>;
     type Error = Error;
@@ -89,6 +134,7 @@ where
 
         // get the tag information
         let metrics = self.metrics.clone();
+        let second_metrics = self.second_metrics.clone();
         let sentry_enabled = self.sentry_enabled;
         let backtrace_enabled = self.backtrace_enabled;
         let tags = sreq.get_tags();
@@ -100,21 +146,25 @@ where
             let response: Self::Response = match fut.await {
                 Ok(response) => response,
                 Err(error) => {
-                    if let Some(reportable_err) = error.as_error::<E>() {
+                    let reportable_err = reportable::<E, E2>(&error);
+                    if let Some(reportable_err) = reportable_err {
                         // if it's not reportable, and we have access to the metrics, record it as a metric.
                         if !reportable_err.is_sentry_event() {
                             // The error (e.g. VapidErrorKind::InvalidKey(String)) might be too cardinal,
                             // but we may need that information to debug a production issue. We can
                             // add an info here, temporarily turn on info level debugging on a given server,
                             // capture it, and then turn it off before we run out of money.
-                            maybe_emit_metrics(&metrics, reportable_err);
+                            maybe_emit_metrics(
+                                metrics_for::<E>(&error, &metrics, second_metrics.as_deref()),
+                                reportable_err,
+                            );
                             debug!("Sentry: Not reporting error (service error): {:?}", error);
                             return Err(error);
                         }
                     };
                     debug!("Reporting error to Sentry (service error): {}", error);
 
-                    let mut event = event_from_actix_error::<E>(&error);
+                    let mut event = event_from_actix_error(&error, reportable_err);
                     // Add in the tags from the request
                     event.tags.extend(tags);
                     event.extra.extend(extras);
@@ -124,30 +174,34 @@ where
                         trace!("event_id = {}", event_id);
                     } else {
                         // log if Sentry is not configured
-                        log_event::<E>(&event, &error, backtrace_enabled);
+                        log_event(&event, reportable_err, backtrace_enabled);
                     }
                     return Err(error);
                 }
             };
             // Check for errors inside the response
             if let Some(error) = response.response().error() {
-                if let Some(reportable_err) = error.as_error::<E>()
+                let reportable_err = reportable::<E, E2>(error);
+                if let Some(reportable_err) = reportable_err
                     && !reportable_err.is_sentry_event()
                 {
-                    maybe_emit_metrics(&metrics, reportable_err);
+                    maybe_emit_metrics(
+                        metrics_for::<E>(error, &metrics, second_metrics.as_deref()),
+                        reportable_err,
+                    );
                     debug!("Not reporting error (service error): {:?}", error);
                     return Ok(response);
                 }
                 debug!("Reporting error to Sentry (response error): {}", error);
 
-                let event = event_from_actix_error::<E>(error);
+                let event = event_from_actix_error(error, reportable_err);
 
                 if sentry_enabled {
                     let event_id = hub.capture_event(event);
                     trace!("event_id = {}", event_id);
                 } else {
                     // log if Sentry is not configured
-                    log_event::<E>(&event, error, backtrace_enabled);
+                    log_event(&event, reportable_err, backtrace_enabled);
                 }
             }
             Ok(response)
@@ -157,10 +211,7 @@ where
 }
 
 /// Emit metrics when a [ReportableError::metric_label] is returned
-fn maybe_emit_metrics<E>(metrics: &StatsdClient, err: &E)
-where
-    E: ReportableError,
-{
+fn maybe_emit_metrics(metrics: &StatsdClient, err: &dyn ReportableError) {
     let Some(label) = err.metric_label() else {
         return;
     };
@@ -259,18 +310,16 @@ fn process_event(
 /// Convert Actix errors into a Sentry event. ReportableError is handled
 /// explicitly so the event can include a backtrace and source error
 /// information.
-fn event_from_actix_error<E>(error: &actix_web::Error) -> sentry::protocol::Event<'static>
-where
-    E: ReportableError + actix_web::ResponseError + 'static,
-{
-    // Actix errors don't have support source/cause, so to get more information
-    // about the error we need to downcast.
-    if let Some(reportable_err) = error.as_error::<E>() {
+fn event_from_actix_error(
+    error: &actix_web::Error,
+    reportable: Option<&dyn ReportableError>,
+) -> sentry::protocol::Event<'static> {
+    match reportable {
         // Use our error and associated backtrace for the event
-        event_from_error(reportable_err)
-    } else {
-        // Fallback to the Actix error
-        sentry::event_from_error(error)
+        Some(reportable_err) => event_from_error(reportable_err),
+        // Fallback to the Actix error: it is none of our error types, so there
+        // is no backtrace or tag/extra data to pull out of it.
+        None => sentry::event_from_error(error),
     }
 }
 
@@ -342,13 +391,11 @@ pub fn exception_from_reportable_error(err: &dyn ReportableError) -> sentry::pro
 }
 
 /// Log the error event instead when Sentry is not configured.
-fn log_event<E>(
+fn log_event(
     event: &sentry::protocol::Event<'static>,
-    error: &actix_web::Error,
+    reportable: Option<&dyn ReportableError>,
     backtrace_enabled: bool,
-) where
-    E: ReportableError + actix_web::ResponseError + 'static,
-{
+) {
     let first_exception = event.exception.last();
     let error_type = first_exception.map_or("UnknownError", |e| e.ty.as_str());
     let error_value = first_exception
@@ -356,9 +403,8 @@ fn log_event<E>(
         .unwrap_or("No error message");
 
     let backtrace = if backtrace_enabled {
-        error
-            .as_error::<E>()
-            .and_then(|e| resolved_backtrace(e))
+        reportable
+            .and_then(resolved_backtrace)
             .map(|bt| format!("\n{bt:?}"))
             .unwrap_or_default()
     } else {
@@ -401,7 +447,97 @@ fn resolved_backtrace(err: &dyn ReportableError) -> Option<Backtrace> {
 
 #[cfg(test)]
 mod tests {
-    use super::{REDACTED_HEADER_VALUE, scrub_event_request_headers, sentry_header_value};
+    use backtrace::Backtrace;
+
+    use cadence::{NopMetricSink, StatsdClient};
+
+    use super::{
+        REDACTED_HEADER_VALUE, metrics_for, reportable, scrub_event_request_headers,
+        sentry_header_value,
+    };
+    use crate::ReportableError;
+
+    /// Stands in for `ApiError`: reportable, so it would reach Sentry.
+    #[derive(Debug)]
+    struct FirstError;
+
+    impl std::fmt::Display for FirstError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("first")
+        }
+    }
+    impl actix_web::ResponseError for FirstError {}
+    impl ReportableError for FirstError {
+        fn backtrace(&self) -> Option<&Backtrace> {
+            None
+        }
+        fn is_sentry_event(&self) -> bool {
+            true
+        }
+    }
+
+    /// Stands in for `TokenserverError`: a routine error that should be counted
+    /// as a metric rather than reported, like the 401 from an expired token.
+    #[derive(Debug)]
+    struct SecondError;
+
+    impl std::fmt::Display for SecondError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("second")
+        }
+    }
+    impl actix_web::ResponseError for SecondError {}
+    impl ReportableError for SecondError {
+        fn backtrace(&self) -> Option<&Backtrace> {
+            None
+        }
+        fn is_sentry_event(&self) -> bool {
+            false
+        }
+        fn metric_label(&self) -> Option<&str> {
+            Some("second.error")
+        }
+    }
+
+    #[test]
+    fn reportable_finds_an_error_of_the_second_type() {
+        let error = actix_web::Error::from(SecondError);
+
+        // Naming only one type sends every error of the other straight to
+        // Sentry and drops its metric.
+        assert!(reportable::<FirstError, FirstError>(&error).is_none());
+
+        let found = reportable::<FirstError, SecondError>(&error)
+            .expect("SecondError should be found as the second type");
+        assert!(!found.is_sentry_event());
+        assert_eq!(found.metric_label(), Some("second.error"));
+    }
+
+    #[test]
+    fn metrics_for_uses_the_second_client_for_the_second_type() {
+        let first = StatsdClient::from_sink("first", NopMetricSink);
+        let second = StatsdClient::from_sink("second", NopMetricSink);
+
+        let error = actix_web::Error::from(SecondError);
+        let picked = metrics_for::<FirstError>(&error, &first, Some(&second));
+        assert!(std::ptr::eq(picked, &second));
+        // Without a second client, everything stays on the first
+        let picked = metrics_for::<FirstError>(&error, &first, None);
+        assert!(std::ptr::eq(picked, &first));
+
+        let error = actix_web::Error::from(FirstError);
+        let picked = metrics_for::<FirstError>(&error, &first, Some(&second));
+        assert!(std::ptr::eq(picked, &first));
+    }
+
+    #[test]
+    fn reportable_finds_an_error_of_the_first_type() {
+        let error = actix_web::Error::from(FirstError);
+        let found =
+            reportable::<FirstError, SecondError>(&error).expect("FirstError should be found");
+        assert!(found.is_sentry_event());
+        assert_eq!(found.metric_label(), None);
+    }
 
     #[test]
     fn before_send_scrub_redacts_request_headers() {
