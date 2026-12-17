@@ -1,0 +1,26 @@
+# BuildKit uses this instead of the root .dockerignore when building
+# .oss-scanner/Dockerfile. The root file leaves out docs/ and the Makefile,
+# which the scanner should be able to read.
+
+# Build output and local tooling state.
+target/
+venv/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+.install.stamp
+workspace/
+book/
+docs/output/
+openapi.json
+*.xml
+
+# Local secrets. Never copy these into an image.
+service-account.json
+.sentryclirc
+.envrc
+config/local.toml
+tools/tokenserver/loadtests/*.pem
+tools/tokenserver/loadtests/*.pub
