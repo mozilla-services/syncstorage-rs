@@ -73,6 +73,11 @@ pub fn stalled_guard() -> WorkerGuard {
     guard
 }
 
+/// A stalled writer behind the guard `main` owns, for tests of a shutdown that cannot write.
+pub fn stalled_log_guard() -> super::LogGuard {
+    super::LogGuard(Some(stalled_guard()))
+}
+
 /// A subscriber that writes events at `level` and above as `message key=value` lines.
 pub fn line_subscriber<W>(writer: W, level: Level) -> impl Subscriber + Send + Sync
 where

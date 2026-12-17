@@ -2111,7 +2111,7 @@ mod tests {
     fn test_row_logs_reach_the_test_subscriber_after_server_logging_starts() {
         // server::test::init_app! installs the global subscriber; the tests' own subscribers
         // must still see the row logs.
-        crate::logging::init_logging(false);
+        crate::logging::init_test_logging();
         test_upload_drops_and_logs_rows_after_retries();
         test_deadline_abandons_logs_and_reports_every_row();
     }
@@ -2155,11 +2155,11 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_and_logging_reset_end_by_the_exit_limit() {
+    fn test_drain_and_logging_stop_end_by_the_exit_limit() {
         // The row log thread writes synchronously to the stalled output, as it does in
         // production. The tracing writer is stalled too, so dropping its guard would block.
         let (row_log, release) = stalled_row_log(&Capture::default());
-        let guard = crate::logging::capture::stalled_guard();
+        let log_guard = crate::logging::capture::stalled_log_guard();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
             release.send(()).unwrap();
@@ -2192,8 +2192,8 @@ mod tests {
             }));
         });
         let limit = limit.unwrap();
-        // What `reset_logging` does with the deadline from the drain.
-        crate::logging::drop_guard_until(guard, limit);
+        // The rest of `main` after the drain.
+        log_guard.stop(Some(limit));
         let exited = std::time::Instant::now();
         releaser.join().unwrap();
 
