@@ -107,17 +107,27 @@ pub struct OffloadBucket<'a> {
     prefix: &'a str,
 }
 
-/// Return the configured GCS bucket and prefix for collections opted into payload offload.
-pub fn offload_bucket<'a>(state: &'a ServerState, collection: &str) -> Option<OffloadBucket<'a>> {
-    let name = state.gcs_payload_bucket.as_deref()?;
+/// Whether `collection` is opted into payload off-load.
+///
+/// Deliberately independent of [`ServerState::gcs_payload_bucket`]: a node
+/// with off-load switched off can still hold `payload_link` rows written
+/// earlier, and those rows' change records must keep reaching the reconciler.
+/// Callers that need to *write* an off-loaded payload want
+/// [`offload_bucket`] instead.
+pub fn is_offload_collection(state: &ServerState, collection: &str) -> bool {
     state
         .gcs_payload_offload_collections
         .iter()
         .any(|c| c == collection)
-        .then_some(OffloadBucket {
-            name,
-            prefix: state.gcs_payload_prefix.as_str(),
-        })
+}
+
+/// Return the configured GCS bucket and prefix for collections opted into payload offload.
+pub fn offload_bucket<'a>(state: &'a ServerState, collection: &str) -> Option<OffloadBucket<'a>> {
+    let name = state.gcs_payload_bucket.as_deref()?;
+    is_offload_collection(state, collection).then_some(OffloadBucket {
+        name,
+        prefix: state.gcs_payload_prefix.as_str(),
+    })
 }
 
 /// Build a GCS client honoring the `endpoint` override. When the override is
