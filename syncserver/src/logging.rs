@@ -4,7 +4,7 @@ use std::fs;
 use std::{
     io::{self, IsTerminal},
     mem::ManuallyDrop,
-    sync::{Mutex, Once, OnceLock, PoisonError, mpsc},
+    sync::{Once, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -35,11 +35,8 @@ pub use rows::row_write_failures;
 /// thread writes.
 pub const ROW_LOG_TARGET: &str = "syncserver::tokenserver::last_seen::rows";
 
-/// Keeps the tracing writer thread running until `reset_logging` drops it.
-static TRACING_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
-
-/// How long `reset_logging` waits for log cleanup when the caller gives no deadline.
-const RESET_BUDGET: Duration = Duration::from_secs(2);
+/// How long `LogGuard::stop` waits for log cleanup when the caller gives no deadline.
+const STOP_BUDGET: Duration = Duration::from_secs(2);
 
 /// Lines the tracing writer dropped because its queue was full.
 static DROPPED_LINES: OnceLock<ErrorCounter> = OnceLock::new();
@@ -139,9 +136,10 @@ pub fn dropped_lines() -> u64 {
 
 /// Installs the global tracing subscriber: MozLog JSON on stdout, or human-readable lines on
 /// stderr (or journald), filtered by `RUST_LOG`. Only the first call does anything (tests call
-/// it repeatedly).
-pub fn init_logging(json: bool) {
+/// it repeatedly), so only it returns a guard that stops a writer.
+pub fn init_logging(json: bool) -> LogGuard {
     static INIT: Once = Once::new();
+    let mut installed = None;
     INIT.call_once(|| {
         let hostname = json.then(hostname);
         let (output, writer) = match &hostname {
@@ -166,7 +164,7 @@ pub fn init_logging(json: bool) {
         // guard.
         if tracing::subscriber::set_global_default(subscriber).is_ok() {
             if let Some((guard, dropped)) = writer {
-                *TRACING_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+                installed = Some(guard);
                 let _ = DROPPED_LINES.set(dropped);
             }
             // `log` crate records, mostly from dependencies, go to the same subscriber.
@@ -175,29 +173,43 @@ pub fn init_logging(json: bool) {
             }
         }
     });
+    LogGuard(installed)
 }
 
-/// Stops the tracing writer, waiting only until `limit` (or `RESET_BUDGET`), so stalled log
-/// output cannot block shutdown. Later events are dropped without blocking: the writer is lossy.
-pub fn reset_logging(limit: Option<Instant>) {
-    let Some(guard) = TRACING_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    else {
-        return;
-    };
-    let limit = limit.unwrap_or_else(|| Instant::now() + RESET_BUDGET);
-    drop_guard_until(guard, limit);
+/// Starts logging for a test process. One subscriber serves every test in the binary, so the
+/// guard outlives any single test instead of stopping the writer when that test returns.
+#[cfg(test)]
+pub(crate) fn init_test_logging() {
+    std::mem::forget(init_logging(false));
+}
+
+/// Keeps the tracing writer thread running. Dropping it flushes the writer's queue, blocking for
+/// as long as tracing-appender's own shutdown timeout takes; `stop` flushes within a deadline
+/// instead. `main` owns the one `init_logging` returns.
+#[must_use = "dropping the guard stops the log writer"]
+pub struct LogGuard(Option<WorkerGuard>);
+
+impl LogGuard {
+    /// Stops the tracing writer, waiting only until `limit` (or `STOP_BUDGET`), so stalled log
+    /// output cannot block shutdown. Later events are dropped without blocking: the writer is
+    /// lossy.
+    pub fn stop(self, limit: Option<Instant>) {
+        let Some(guard) = self.0 else {
+            // journald writes without a writer thread, so there is nothing to stop.
+            return;
+        };
+        let limit = limit.unwrap_or_else(|| Instant::now() + STOP_BUDGET);
+        drop_guard_until(guard, limit);
+    }
 }
 
 /// Drops `guard` on a helper thread, waiting at most until `limit`. The drop flushes the queue
 /// for up to about a second; if the queue is still full, tracing-appender prints a notice to
 /// stdout.
-pub(crate) fn drop_guard_until(guard: WorkerGuard, limit: Instant) {
+fn drop_guard_until(guard: WorkerGuard, limit: Instant) {
     let (dropped, wait) = mpsc::channel();
     let spawned = thread::Builder::new()
-        .name("log-reset".to_owned())
+        .name("log-stop".to_owned())
         .spawn(guard_dropper(guard, dropped));
     if spawned.is_ok() {
         let _ = wait.recv_timeout(limit.saturating_duration_since(Instant::now()));

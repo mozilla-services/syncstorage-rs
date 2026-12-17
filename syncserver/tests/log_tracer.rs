@@ -11,7 +11,7 @@ fn enabled(level: Level, target: &str) -> bool {
 
 #[test]
 fn log_records_go_through_the_rust_log_filter() {
-    temp_env::with_var("RUST_LOG", Some("warn,noisy_crate=error"), || {
+    let _guard = temp_env::with_var("RUST_LOG", Some("warn,noisy_crate=error"), || {
         init_logging(false)
     });
 
