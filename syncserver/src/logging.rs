@@ -248,8 +248,10 @@ mod tests {
     #[test]
     fn test_failed_spawn_keeps_the_guard() {
         let (dropped, _wait) = mpsc::channel();
-        let dropper = guard_dropper(stalled_guard(), dropped);
+        let guard = stalled_guard();
+        // Timed from before guard_dropper, so dropping the guard there would fail the test too.
         let began = Instant::now();
+        let dropper = guard_dropper(guard, dropped);
         // What a failed spawn does with its closure.
         drop(dropper);
         assert!(
