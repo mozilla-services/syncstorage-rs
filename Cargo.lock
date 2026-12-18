@@ -1515,7 +1515,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "glean"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "syncserver"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "actix-cors",
  "actix-http",
@@ -4611,7 +4611,7 @@ dependencies = [
 
 [[package]]
 name = "syncserver-common"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "actix-web",
  "backtrace",
@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "syncserver-db-common"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "backtrace",
  "deadpool",
@@ -4645,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "syncserver-settings"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "config",
  "num_cpus",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-db"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "deadpool",
@@ -4683,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-db-common"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "backtrace",
@@ -4702,7 +4702,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-mysql"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-postgres"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4742,7 +4742,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-settings"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "rand 0.10.4",
  "serde",
@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "syncstorage-spanner"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "actix-web",
  "async-trait",
@@ -4949,7 +4949,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokenserver-auth"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-common"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "actix-web",
  "backtrace",
@@ -4988,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-db"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5008,7 +5008,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-db-common"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "backtrace",
@@ -5028,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-mysql"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5047,7 +5047,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-postgres"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5066,7 +5066,7 @@ dependencies = [
 
 [[package]]
 name = "tokenserver-settings"
-version = "0.25.2"
+version = "0.26.0"
 dependencies = [
  "jsonwebtoken 12.0.0",
  "regex",

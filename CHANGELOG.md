@@ -1,3 +1,66 @@
+<a name="0.26.0"></a>
+## 0.26.0 (2026-12-18)
+
+
+#### Features
+
+*   exclude non-offloaded collections from collection specific writes (#2779) ([12e53173](https://github.com/mozilla-services/syncstorage-rs/commit/12e53173ddea19acb21192a81abf4177d1014920))
+*   check potentially two error types in SentryWrapper (#2821) ([50b06f91](https://github.com/mozilla-services/syncstorage-rs/commit/50b06f9166979b96f8e8c0dafbf81c23fb2216ff))
+*   run two periodic metric reporters in unified service (#2803) ([26a61aba](https://github.com/mozilla-services/syncstorage-rs/commit/26a61abaa067e9d4bb03b7ef3d6294dcf6836a42))
+*   add collection id to offloaded payload obj name & metadata (#2774) ([7979fce1](https://github.com/mozilla-services/syncstorage-rs/commit/7979fce1f29587fa6eca08c8d39c2a832454f181))
+*   check tokenserver db for healthcheck in unified service (#2776) ([b7022b42](https://github.com/mozilla-services/syncstorage-rs/commit/b7022b4202422a7e558f5e950d2d31d225d2f757))
+*   tighten the fxa_uid check, matching fxa's (#2794) ([d065a6b3](https://github.com/mozilla-services/syncstorage-rs/commit/d065a6b30e2826b394237ae014f1cf96211a9c09))
+* **tokenserver:**  run tokenserver migrations by default (#2782) ([a0c78f61](https://github.com/mozilla-services/syncstorage-rs/commit/a0c78f61787b892c70fe2bdea9eb76792cc44554))
+
+#### Chore
+
+*   add oss-scanner build and threat model (#2812) ([d60e6f11](https://github.com/mozilla-services/syncstorage-rs/commit/d60e6f11f51df41ad271eac83bc8510a74fa99ea))
+*   remove slog (3/3) (#2806) ([b99654ca](https://github.com/mozilla-services/syncstorage-rs/commit/b99654ca1f84a18fcd6706588ecfc4ef81cb054b))
+*   keep local secret files out of the docker build context (#2807) ([e35c2601](https://github.com/mozilla-services/syncstorage-rs/commit/e35c26016f0ab173ab0f134e7f0fc23fafffcbc1))
+*   bump local and CI mysql to 8.4 (#2771) ([180fc686](https://github.com/mozilla-services/syncstorage-rs/commit/180fc686d325ddf98bf9c9b876af97671d76e3a6))
+* **deps:**
+  *  bump the actions-deps group with 4 updates (#2799) ([89563e94](https://github.com/mozilla-services/syncstorage-rs/commit/89563e943c88e8bc067caee22a27394dc9127d37))
+  *  bump the prod-deps group with 10 updates (#2798) ([49c6ed68](https://github.com/mozilla-services/syncstorage-rs/commit/49c6ed686999667dd422d3015901e1171f7b5441))
+* **deps-dev:**  bump filelock from 4.2.1 to 4.3.0 (#2809) ([13430473](https://github.com/mozilla-services/syncstorage-rs/commit/134304733acdb97559ad61fa694870730fd976b5))
+* **metrics:**  add gcs object committed metadata statsd counter (#2772) ([14ba50be](https://github.com/mozilla-services/syncstorage-rs/commit/14ba50befb15d1afb35ff679d4603127c6ccb36a))
+
+#### Refactor
+
+*   expose our own logging guard for its lifecycle ([b22bb565](https://github.com/mozilla-services/syncstorage-rs/commit/b22bb565183e7e20609904c7268f8d7233f4844f))
+*   switch call sites from slog to tracing (2/3) (#2765) ([272e16d7](https://github.com/mozilla-services/syncstorage-rs/commit/272e16d7bfa4e655bae1fe1fdd12512fc32c6630))
+* **logging:**
+  *  simplify the shutdown guard drop and drop the dropped-lines line ([db0698a4](https://github.com/mozilla-services/syncstorage-rs/commit/db0698a449932af9cc5350567bef11158b1fb2b1))
+  *  drop the unused result from init_logging ([084c4422](https://github.com/mozilla-services/syncstorage-rs/commit/084c4422246f77a5590b2c3a30dc8cca16826884))
+  *  add tracing next to slog (1/3) (#2758) ([6e3b8d5f](https://github.com/mozilla-services/syncstorage-rs/commit/6e3b8d5f31f8b7bfe7200aaad80888eee0e5bc99))
+
+#### Doc
+
+*   note to check stage's deployment after release (#2804) ([6ecef3e0](https://github.com/mozilla-services/syncstorage-rs/commit/6ecef3e02815cc9ecb153358c08910aeca399dea))
+*   recalculate mutations per new offloaded payload columns (#2792) ([cb93e1bb](https://github.com/mozilla-services/syncstorage-rs/commit/cb93e1bbb4ebe11b20ac8c3112b6360337b3f0d5))
+
+#### Bug Fixes
+
+*   keep tokenserver error metrics under the tokenserver prefix (#2823) ([788efc5c](https://github.com/mozilla-services/syncstorage-rs/commit/788efc5ca5d06dbc50c31ed9a8718461feaf01e2))
+* **ci:**  escape slashes in sbom name for release branches (#2784) ([c6e59a2e](https://github.com/mozilla-services/syncstorage-rs/commit/c6e59a2e8aef4e98c18c19c1241d42a2109c85da))
+* **deps:**
+  *  bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#2810) ([398abbd2](https://github.com/mozilla-services/syncstorage-rs/commit/398abbd2d91977fa0f0827971a0aa699e48c7bef))
+  *  bump url to 2.5.9 for RUSTSEC-2026-0592 (#2778) ([e43552d5](https://github.com/mozilla-services/syncstorage-rs/commit/e43552d57fb263d45bee13cbcd18a9d76e29ba69))
+* **syncserver:**  reject offsets that do not match the sort (#2738) ([92227f53](https://github.com/mozilla-services/syncstorage-rs/commit/92227f53a2fb6dac86c36a8ff0dd3b9afe202cf5))
+* **tokenserver:**
+  *  use exponential back-off for last-seen BigQuery retries (#2800) ([84e0b78d](https://github.com/mozilla-services/syncstorage-rs/commit/84e0b78d1837736eb8819dde0aee21a2fef7a77e))
+  *  log dropped last-seen observations with fxa_uid (#2797) ([f96bffb6](https://github.com/mozilla-services/syncstorage-rs/commit/f96bffb6ef765c6b5d08a44dde7cefbe02ac133f))
+
+#### Test
+
+*   wait a centisecond before the second write in test_if_modified_since_on_info_views ([5d0d7871](https://github.com/mozilla-services/syncstorage-rs/commit/5d0d7871c2034efa4aaf0ae9daa469f79b47adfa))
+*   create the replaced user before the request in test_user_updates_with_new_client_state ([a56eb274](https://github.com/mozilla-services/syncstorage-rs/commit/a56eb274288e076498fd93a705d4db382b0f4fab))
+* **logging:**
+  *  time the failed-spawn test from before guard_dropper ([762c21c5](https://github.com/mozilla-services/syncstorage-rs/commit/762c21c561d5c167db1e37b0e020542d23fff4ed))
+  *  cover the LogTracer wiring in its own process ([548dd7cc](https://github.com/mozilla-services/syncstorage-rs/commit/548dd7cc98a05d7a241fd72825dc22fe81e00ded))
+* **syncserver:**  stop Spanner server tests from sharing a test user (#2802) ([965a1dc7](https://github.com/mozilla-services/syncstorage-rs/commit/965a1dc7acff2398804e62d1c551f042196c1790))
+
+
+
 <a name="0.25.2"></a>
 ## 0.25.2 (2026-11-24)
 
