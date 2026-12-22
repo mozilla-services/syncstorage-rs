@@ -458,3 +458,128 @@ def storage_app_for_token(token: dict) -> tuple[TestApp, str]:
         {"auth_token": token["id"], "auth_secret": token["key"]},
     )
     return app, endpoint.path
+
+
+# ── FxA stage helpers ─────────────────────────────────────────────────────────
+
+#: How many times to try each FxA stage call before giving up.
+FXA_STAGE_ATTEMPTS = 4
+#: Base delay between attempts, multiplied by the attempt number.
+FXA_STAGE_BACKOFF_SECONDS = 5
+#: How long to wait for the verification email to show up on restmail.
+FXA_VERIFY_EMAIL_TIMEOUT_SECONDS = 60
+#: Status the FxA stage WAF answers with when it blocks a request.
+FXA_WAF_BLOCKED_STATUS = 406
+
+
+class FxaStageUnavailable(Exception):
+    """FxA stage (or restmail) didn't give a usable answer during test setup."""
+
+
+class FxaStageWafRejected(Exception):
+    """The FxA stage WAF blocked us even though CI_WAF_TOKEN was sent."""
+
+
+def _watch_fxa_responses(*fxa_clients) -> dict:
+    """Record the last response each PyFxA client got, for error messages.
+
+    PyFxA raises OutOfProtocolError for any non-JSON answer without keeping
+    the status code, so a WAF block, a rate limit and a 502 all look the
+    same. A requests response hook keeps the details around.
+    """
+    last: dict = {}
+
+    def _hook(resp, *args, **kwargs):
+        content_type = resp.headers.get("content-type", "")
+        last.clear()
+        last["status"] = resp.status_code
+        last["content_type"] = content_type
+        last["request"] = f"{resp.request.method} {resp.url}"
+        if not content_type.startswith("application/json"):
+            last["body"] = " ".join(resp.text.split())[:200]
+
+    for fxa_client in fxa_clients:
+        # PyFxA keeps its requests session private; tests only.
+        fxa_client.apiclient._session.hooks["response"].append(_hook)
+    return last
+
+
+def _describe(last: dict) -> str:
+    """Format a recorded response for an error message."""
+    if not last:
+        return "no response recorded"
+    return (
+        f"{last['request']} returned HTTP {last['status']}, "
+        f"content-type {last['content_type']!r}, body {last.get('body', '')!r}"
+    )
+
+
+def _call_fxa_stage(last: dict, what: str, func, *args, **kwargs):
+    """Call func(*args, **kwargs), retrying FxA stage outage responses.
+
+    Non-JSON answers (OutOfProtocolError) and 5xx ServerErrors are retried,
+    then raised as FxaStageUnavailable. A WAF block is raised right away as
+    FxaStageWafRejected, since retrying won't help and it's on our side.
+    4xx ClientErrors are raised as is: they usually mean the request is wrong.
+    """
+    from fxa.errors import OutOfProtocolError, ServerError
+
+    for attempt in range(1, FXA_STAGE_ATTEMPTS + 1):
+        try:
+            return func(*args, **kwargs)
+        except (OutOfProtocolError, ServerError) as err:
+            if last.get("status") == FXA_WAF_BLOCKED_STATUS:
+                raise FxaStageWafRejected(
+                    f"{what}: FxA stage WAF blocked the request even though "
+                    f"CI_WAF_TOKEN is set; the token is probably wrong or was "
+                    f"rotated. {_describe(last)}"
+                ) from err
+            if attempt == FXA_STAGE_ATTEMPTS:
+                raise FxaStageUnavailable(
+                    f"{what} failed {attempt} times. Last: {_describe(last)}"
+                ) from err
+            time.sleep(FXA_STAGE_BACKOFF_SECONDS * attempt)
+
+
+def create_verified_fxa_stage_account(client, oauth_client, password: str, scope: str):
+    """Create and verify an FxA stage account, then get an OAuth token for it.
+
+    Returns (acct, session, oauth_token). Raises FxaStageUnavailable when FxA
+    stage or restmail are down, and FxaStageWafRejected when the WAF refuses
+    our CI token.
+    """
+    from fxa.tests.utils import TestEmailAccount
+
+    last = _watch_fxa_responses(client, oauth_client)
+
+    def _create():
+        # Fresh address per attempt: if an earlier attempt did create the
+        # account before the bad response, reusing the email would hit
+        # "account already exists".
+        acct = TestEmailAccount()
+        return acct, client.create_account(acct.email, password=password)
+
+    acct, session = _call_fxa_stage(last, "create_account", _create)
+
+    deadline = time.monotonic() + FXA_VERIFY_EMAIL_TIMEOUT_SECONDS
+    while not acct.messages:
+        if time.monotonic() > deadline:
+            raise FxaStageUnavailable(
+                f"no verification email on restmail within "
+                f"{FXA_VERIFY_EMAIL_TIMEOUT_SECONDS}s"
+            )
+        time.sleep(0.5)
+        acct.fetch()
+    for m in acct.messages:
+        if "x-verify-code" in m["headers"]:
+            _call_fxa_stage(
+                last,
+                "verify_email_code",
+                session.verify_email_code,
+                m["headers"]["x-verify-code"],
+            )
+
+    oauth_token = _call_fxa_stage(
+        last, "authorize_token", oauth_client.authorize_token, session, scope
+    )
+    return acct, session, oauth_token
