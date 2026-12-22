@@ -553,6 +553,9 @@ jobs:
         env:
           SYNCSTORAGE_RS_IMAGE: app:build
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
+          # Fork PRs get no secrets, so the real FxA e2e tests skip there
+          # instead of failing; everywhere else a missing token fails.
+          CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
         uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
@@ -858,6 +861,9 @@ jobs:
         env:
           SYNCSTORAGE_RS_IMAGE: app:build
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
+          # Fork PRs get no secrets, so the real FxA e2e tests skip there
+          # instead of failing; everywhere else a missing token fails.
+          CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
         uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
@@ -1184,6 +1190,9 @@ jobs:
         env:
           SYNCSTORAGE_RS_IMAGE: app:build
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
+          # Fork PRs get no secrets, so the real FxA e2e tests skip there
+          # instead of failing; everywhere else a missing token fails.
+          CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
         uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
@@ -1253,6 +1262,9 @@ jobs:
         env:
           SYNCSTORAGE_RS_IMAGE: app:build
           CI_WAF_TOKEN: ${{ secrets.CI_WAF_TOKEN }}
+          # Fork PRs get no secrets, so the real FxA e2e tests skip there
+          # instead of failing; everywhere else a missing token fails.
+          CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
         uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a

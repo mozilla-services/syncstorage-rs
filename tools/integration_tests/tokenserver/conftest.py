@@ -103,15 +103,19 @@ def fxa_auth():
 
     FxA stage sits behind a WAF that blocks account creation (HTTP 406)
     unless PyFxA sends CI_WAF_TOKEN. GitHub doesn't give secrets to fork PRs,
-    so without the token these tests are skipped. If FxA stage is down after
-    retries they are skipped too, with the HTTP status in the reason. A WAF
-    block while the token is set fails, since that means our token is bad.
+    so there (CI_IS_FORK_PR=true) these tests are skipped. Anywhere else a
+    missing token fails, so losing the secret can't quietly turn the real FxA
+    check off. If FxA stage is down after retries the tests are skipped, with
+    the HTTP status in the reason. A WAF block while the token is set fails,
+    since that means our token is bad.
     """
     if not os.environ.get("CI_WAF_TOKEN"):
-        pytest.skip(
-            "CI_WAF_TOKEN not set (fork PR or local run); the FxA stage WAF "
-            "blocks account creation without it"
+        reason = (
+            "CI_WAF_TOKEN not set; the FxA stage WAF blocks account creation without it"
         )
+        if os.environ.get("CI_IS_FORK_PR") == "true":
+            pytest.skip(f"{reason} (fork PRs get no secrets)")
+        pytest.fail(f"{reason}. Pass it through to the e2e test container.")
 
     from fxa.core import Client
     from fxa.errors import ClientError, ServerError
