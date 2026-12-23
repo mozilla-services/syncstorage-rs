@@ -23,7 +23,6 @@ Helper functions and constants live in helpers.py.
 import os
 import random
 import string
-import time
 
 import pytest
 from sqlalchemy import create_engine
@@ -31,6 +30,8 @@ from sqlalchemy import create_engine
 from integration_tests.tokenserver.helpers import (
     LOCAL_NODE_URL,
     NODE_URL,
+    FxaStageUnavailable,
+    create_verified_fxa_stage_account,
     get_or_add_service,
     make_app,
     seeded_ctx,
@@ -99,11 +100,26 @@ def fxa_auth():
     network round-trip to the FxA staging service plus email verification,
     which can take several seconds. One account is sufficient for all e2e
     tests in a single session.
+
+    FxA stage sits behind a WAF that blocks account creation (HTTP 406)
+    unless PyFxA sends CI_WAF_TOKEN. GitHub doesn't give secrets to fork PRs,
+    so there (CI_IS_FORK_PR=true) these tests are skipped. Anywhere else a
+    missing token fails, so losing the secret can't quietly turn the real FxA
+    check off. If FxA stage is down after retries the tests are skipped, with
+    the HTTP status in the reason. A WAF block while the token is set fails,
+    since that means our token is bad.
     """
+    if not os.environ.get("CI_WAF_TOKEN"):
+        reason = (
+            "CI_WAF_TOKEN not set; the FxA stage WAF blocks account creation without it"
+        )
+        if os.environ.get("CI_IS_FORK_PR") == "true":
+            pytest.skip(f"{reason} (fork PRs get no secrets)")
+        pytest.fail(f"{reason}. Pass it through to the e2e test container.")
+
     from fxa.core import Client
     from fxa.errors import ClientError, ServerError
     from fxa.oauth import Client as OAuthClient
-    from fxa.tests.utils import TestEmailAccount
 
     FXA_ACCOUNT_STAGE_HOST = "https://api-accounts.stage.mozaws.net"
     FXA_OAUTH_STAGE_HOST = "https://oauth.stage.mozaws.net"
@@ -112,20 +128,15 @@ def fxa_auth():
     PASSWORD_CHARACTERS = string.ascii_letters + string.punctuation + string.digits
 
     password = "".join(random.choice(PASSWORD_CHARACTERS) for _ in range(32))
-    acct = TestEmailAccount()
     client = Client(FXA_ACCOUNT_STAGE_HOST)
     oauth_client = OAuthClient(CLIENT_ID, None, server_url=FXA_OAUTH_STAGE_HOST)
 
-    session = client.create_account(acct.email, password=password)
-    # Poll for the verification email
-    while not acct.messages:
-        time.sleep(0.5)
-        acct.fetch()
-    for m in acct.messages:
-        if "x-verify-code" in m["headers"]:
-            session.verify_email_code(m["headers"]["x-verify-code"])
-
-    oauth_token = oauth_client.authorize_token(session, SCOPE)
+    try:
+        acct, session, oauth_token = create_verified_fxa_stage_account(
+            client, oauth_client, password, SCOPE
+        )
+    except FxaStageUnavailable as err:
+        pytest.skip(f"FxA stage unavailable, skipping real FxA e2e tests: {err}")
 
     yield {
         "session": session,
