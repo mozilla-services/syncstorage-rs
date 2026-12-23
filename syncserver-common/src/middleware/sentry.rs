@@ -415,7 +415,7 @@ fn log_event(
         .request
         .as_ref()
         .and_then(|r| r.url.as_ref())
-        .map(|u| u.to_string())
+        .map(|u| loggable_path(u.path()))
         .unwrap_or_default();
     let method = event
         .request
@@ -432,6 +432,22 @@ fn log_event(
         error_value,
         backtrace
     );
+}
+
+/// The request path to log: no query string, and the user id segment of
+/// `/1.5/{uid}/...` and `/1.0/users/{fxa_uid}/...` replaced with a placeholder.
+fn loggable_path(path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut segments: Vec<&str> = path.split('/').collect();
+    let placeholder = match segments.as_slice() {
+        ["", "1.5", uid, ..] if !uid.is_empty() => Some((2, "{uid}")),
+        ["", "1.0", "users", uid, ..] if !uid.is_empty() => Some((3, "{fxa_uid}")),
+        _ => None,
+    };
+    if let Some((i, placeholder)) = placeholder {
+        segments[i] = placeholder;
+    }
+    segments.join("/")
 }
 
 /// Return a resolved `Backtrace` from `ReportableError`.
@@ -452,7 +468,7 @@ mod tests {
     use cadence::{NopMetricSink, StatsdClient};
 
     use super::{
-        REDACTED_HEADER_VALUE, metrics_for, reportable, scrub_event_request_headers,
+        REDACTED_HEADER_VALUE, loggable_path, metrics_for, reportable, scrub_event_request_headers,
         sentry_header_value,
     };
     use crate::ReportableError;
@@ -579,6 +595,51 @@ mod tests {
                 REDACTED_HEADER_VALUE,
                 "expected `{name}` to be redacted"
             );
+        }
+    }
+
+    #[test]
+    fn loggable_path_redacts_the_storage_uid() {
+        assert_eq!(
+            loggable_path("/1.5/12345/storage/bookmarks/abc"),
+            "/1.5/{uid}/storage/bookmarks/abc"
+        );
+        assert_eq!(
+            loggable_path("/1.5/12345/info/collections"),
+            "/1.5/{uid}/info/collections"
+        );
+        assert_eq!(loggable_path("/1.5/12345"), "/1.5/{uid}");
+        assert_eq!(loggable_path("/1.5/"), "/1.5/");
+    }
+
+    #[test]
+    fn loggable_path_drops_the_query_string() {
+        assert_eq!(
+            loggable_path("/1.5/12345/storage/history?full=1&newer=1700000000.00"),
+            "/1.5/{uid}/storage/history"
+        );
+        assert_eq!(loggable_path("/1.0/sync/1.5?duration=100"), "/1.0/sync/1.5");
+    }
+
+    #[test]
+    fn loggable_path_redacts_the_fxa_uid() {
+        assert_eq!(
+            loggable_path("/1.0/users/0123456789abcdef0123456789abcdef/storage"),
+            "/1.0/users/{fxa_uid}/storage"
+        );
+    }
+
+    #[test]
+    fn loggable_path_keeps_paths_without_a_uid() {
+        for path in [
+            "/1.0/sync/1.5",
+            "/1.0/webhooks/fxa/events",
+            "/__heartbeat__",
+            "/__lbheartbeat__",
+            "/",
+            "",
+        ] {
+            assert_eq!(loggable_path(path), path);
         }
     }
 

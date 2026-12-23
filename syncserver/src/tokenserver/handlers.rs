@@ -371,11 +371,16 @@ pub async fn handle_fxa_events(
         .await?
         .id;
 
+    // Logged instead of the fxa uid, like the delete endpoint does.
+    let hashed_fxa_uid = {
+        let full = fxa_metrics_hash(&claims.sub, state.fxa_metrics_hash_secret.as_bytes());
+        full[0..32].to_owned()
+    };
     for event_type in events.keys() {
         let email = format!("{}@{}", claims.sub, state.fxa_email_domain);
         match event_type.as_str() {
             "https://schemas.accounts.firefox.com/event/delete-user" => {
-                info!("Processing account delete for {}", email);
+                info!(metrics_uid = hashed_fxa_uid, "Processing account delete");
                 db.retire_user(RetireUser { service_id, email }).await?;
                 metrics.incr_with_tag(METRIC_EVENTS_PROCESSED, "event_type", "delete_user");
             }
@@ -384,7 +389,7 @@ pub async fn handle_fxa_events(
                     .get("changeTime")
                     .and_then(|t| t.as_i64())
                 {
-                    info!("Processing password change for {}", email);
+                    info!(metrics_uid = hashed_fxa_uid, "Processing password change");
                     db.update_user_generation(UpdateUserGeneration {
                         service_id,
                         email,
@@ -397,8 +402,8 @@ pub async fn handle_fxa_events(
             }
             _ => {
                 info!(
-                    "Dropping unhandled event type {:?} for {}",
-                    event_type, email
+                    metrics_uid = hashed_fxa_uid,
+                    "Dropping unhandled event type {:?}", event_type
                 );
             }
         }
