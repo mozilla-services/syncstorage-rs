@@ -129,10 +129,7 @@ pub trait Db {
             // There are no users in the database with the given email and service ID, so
             // allocate a new one if allowed by configuration.
             if !params.allow_new_users {
-                warn!(
-                    email = params.email,
-                    "New users registration is disabled by configuration"
-                );
+                warn!("New users registration is disabled by configuration");
                 return Err(DbError::user_not_created());
             }
 
