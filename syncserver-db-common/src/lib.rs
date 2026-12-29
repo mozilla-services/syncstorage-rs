@@ -31,12 +31,10 @@ where
     #[cfg(debug_assertions)]
     conn.set_instrumentation(|event: InstrumentationEvent<'_>| {
         if let InstrumentationEvent::FinishQuery { query, error, .. } = event {
-            // Prefer the plain log crate for now as it works easily w/ unit
-            // tests via RUST_LOG=syncserver=debug
             if let Some(err) = error {
-                log::debug!("QUERY Failed: {} {}", query, err);
+                tracing::debug!("QUERY Failed: {} {}", query, err);
             } else {
-                log::debug!("QUERY: {}", query);
+                tracing::debug!("QUERY: {}", query);
             }
         };
     });
