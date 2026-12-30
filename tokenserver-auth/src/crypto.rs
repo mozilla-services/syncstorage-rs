@@ -387,9 +387,7 @@ impl FxaAdminAssertionVerifier {
         }
 
         // Space-delimited per RFC 6749, so one assertion can in principle
-        // carry several admin scopes. Note `TokenClaims` (oauth/native.rs)
-        // splits the oldsync scope on commas instead; that is a pre-existing
-        // deviation, not a convention to copy.
+        // carry several admin scopes.
         let authorized = claims
             .scope
             .as_deref()
