@@ -10,6 +10,8 @@ use syncserver_common::Metrics;
 use tokenserver_common::TokenserverError;
 use tokenserver_settings::Settings;
 
+mod scope;
+
 const SYNC_SCOPE: &str = "https://identity.mozilla.com/apps/oldsync";
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -17,20 +19,21 @@ struct TokenClaims {
     #[serde(rename = "sub")]
     user: String,
     client_id: String,
+    #[serde(default)]
     scope: String,
     #[serde(rename = "fxa-generation")]
     generation: Option<i64>,
 }
 
-impl TokenClaims {
-    fn validate(self) -> Result<VerifyOutput, TokenserverError> {
-        if !self.scope.split(',').any(|scope| scope == SYNC_SCOPE) {
-            return Err(TokenserverError::invalid_credentials(
-                "Unauthorized".to_string(),
-            ));
-        }
-        Ok(self.into())
+fn require_sync_scope<'a>(
+    scopes: impl Iterator<Item = &'a str> + Clone,
+) -> Result<(), TokenserverError> {
+    if !scope::scope_matches(scopes, &[SYNC_SCOPE]) {
+        return Err(TokenserverError::invalid_credentials(
+            "Unauthorized".to_string(),
+        ));
     }
+    Ok(())
 }
 
 impl From<TokenClaims> for VerifyOutput {
@@ -79,32 +82,20 @@ where
         })
     }
 
-    async fn remote_verify_token(&self, token: &str) -> Result<TokenClaims, TokenserverError> {
+    async fn remote_verify_token(&self, token: &str) -> Result<VerifyOutput, TokenserverError> {
         #[derive(Serialize)]
         struct VerifyRequest<'a> {
             token: &'a str,
         }
 
-        #[derive(Serialize, Deserialize)]
+        #[derive(Deserialize)]
         struct VerifyResponse {
-            user: String,
-            client_id: String,
+            #[serde(flatten)]
+            output: VerifyOutput,
             scope: Vec<String>,
-            generation: Option<i64>,
         }
 
-        impl From<VerifyResponse> for TokenClaims {
-            fn from(value: VerifyResponse) -> Self {
-                Self {
-                    user: value.user,
-                    client_id: value.client_id,
-                    scope: value.scope.join(","),
-                    generation: value.generation,
-                }
-            }
-        }
-
-        Ok(self
+        let response = self
             .http_client
             .post(self.verify_url.clone())
             .json(&VerifyRequest { token })
@@ -123,8 +114,9 @@ where
             })?
             .json::<VerifyResponse>()
             .await
-            .map_err(unauthorized_err_with_ctx)?
-            .into())
+            .map_err(unauthorized_err_with_ctx)?;
+        require_sync_scope(response.scope.iter().map(String::as_str))?;
+        Ok(response.output)
     }
 
     async fn get_remote_jwks(&self) -> Result<Vec<J>, TokenserverError> {
@@ -223,13 +215,16 @@ where
                 }
                 match e {
                     JWTVerifyError::DecodingError | JWTVerifyError::InvalidKey => {
-                        self.remote_verify_token(&token).await?
+                        return self.remote_verify_token(&token).await;
                     }
                     e => return Err(unauthorized_err_with_ctx(e)),
                 }
             }
         };
-        claims.validate()
+
+        let scopes = claims.scope.split_whitespace();
+        require_sync_scope(scopes)?;
+        Ok(claims.into())
     }
 }
 
@@ -489,30 +484,89 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_sync_scope_fails() -> Result<(), TokenserverError> {
-        let server = mockito::Server::new_async().await;
-        let token_claims = TokenClaims {
-            user: "fxa_id".to_string(),
-            client_id: "client_id".to_string(),
-            scope: "some other scope".to_string(),
-            generation: Some(124),
-        };
-        mock_jwk_verifier!(token, Ok(serde_json::from_str(token).unwrap()));
+        let mut server = mockito::Server::new_async().await;
+        let mock_verify = server
+            .mock("POST", "/v1/verify")
+            .expect(0)
+            .create_async()
+            .await;
+        mock_jwk_verifier!(
+            token,
+            serde_json::from_str(token).map_err(|_| JWTVerifyError::DecodingError)
+        );
         let jwk_verifiers = vec![MockJWTVerifier {}];
         let settings = Settings {
             fxa_oauth_server_url: server.url(),
             ..Settings::default()
         };
         let verifier: Verifier<MockJWTVerifier> = Verifier::new(&settings, jwk_verifiers).unwrap();
-        let err = verifier
-            .verify(
-                serde_json::to_string(&token_claims).unwrap(),
-                &Default::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, "invalid-credentials");
-        assert_eq!(err.http_status, 401);
-        assert_eq!(err.description, "Unauthorized");
+        for scope in [
+            None,
+            Some(""),
+            Some("some other scope"),
+            Some(&format!("profile,{SYNC_SCOPE}")),
+            Some("https:/"),
+        ] {
+            let mut claims = json!({"sub": "fxa_id", "client_id": "client_id"});
+            if let Some(scope) = scope {
+                claims["scope"] = json!(scope);
+            }
+            let err = verifier
+                .verify(claims.to_string(), &Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, "invalid-credentials");
+            assert_eq!(err.http_status, 401);
+            assert_eq!(err.description, "Unauthorized");
+        }
+        mock_verify.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_jwt_and_remote_scope_formats() -> Result<(), TokenserverError> {
+        let mut server = mockito::Server::new_async().await;
+        mock_jwk_verifier!(
+            token,
+            serde_json::from_str(token).map_err(|_| JWTVerifyError::DecodingError)
+        );
+        let settings = Settings {
+            fxa_oauth_server_url: server.url(),
+            ..Settings::default()
+        };
+        let verifier = Verifier::new(&settings, vec![MockJWTVerifier {}])?;
+        let parent = "https://identity.mozilla.com/apps";
+        let token = json!({
+            "sub": "uid",
+            "client_id": "client",
+            "scope": format!(" profile\t  {parent} "),
+        });
+        let local = verifier
+            .verify(token.to_string(), &Default::default())
+            .await?;
+        for (scope, authorized) in [
+            (json!(["profile", parent]), true),
+            (json!([format!("profile {SYNC_SCOPE}")]), false),
+            (json!([format!("profile,{SYNC_SCOPE}")]), false),
+            (json!(["https:"]), false),
+        ] {
+            let body = json!({"user": "uid", "client_id": "client", "scope": scope});
+            let mock_verify = server
+                .mock("POST", "/v1/verify")
+                .with_body(body.to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let remote = verifier
+                .verify("opaque".to_owned(), &Default::default())
+                .await;
+            if authorized {
+                assert_eq!(remote?, local);
+            } else {
+                assert_eq!(remote.unwrap_err().http_status, 401);
+            }
+            mock_verify.assert_async().await;
+        }
 
         Ok(())
     }
