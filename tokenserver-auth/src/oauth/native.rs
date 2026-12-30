@@ -101,20 +101,38 @@ where
             .json(&VerifyRequest { token })
             .send()
             .await
-            .map_err(unauthorized_err_with_ctx)
-            .and_then(|res| {
-                if !res.status().is_success() {
-                    Err(unauthorized_err_with_ctx(format!(
-                        "Got verify status code: {}",
-                        res.status()
-                    )))
-                } else {
-                    Ok(res)
-                }
-            })?
+            .map_err(verify_request_error)?;
+        let status = response.status();
+        if !status.is_success() && !status.is_client_error() {
+            return Err(TokenserverError::oauth_fxa_unavailable(format!(
+                "Unexpected FxA verify status: {status}"
+            )));
+        }
+
+        // PyFxA requires JSON even for a 4xx to count as a credential rejection.
+        if !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+        {
+            return Err(TokenserverError::oauth_fxa_unavailable(format!(
+                "Non-JSON FxA verify response: {status}"
+            )));
+        }
+        if status.is_client_error() {
+            response
+                .json::<serde_json::Value>()
+                .await
+                .map_err(verify_request_error)?;
+            return Err(unauthorized_err_with_ctx(format!(
+                "Got verify status code: {status}"
+            )));
+        }
+
+        let response = response
             .json::<VerifyResponse>()
             .await
-            .map_err(unauthorized_err_with_ctx)?;
+            .map_err(verify_request_error)?;
         require_sync_scope(response.scope.iter().map(String::as_str))?;
         Ok(response.output)
     }
@@ -179,11 +197,9 @@ where
     /// If FxA's public keys were not supplied, then the verifier will query FxA's /v1/jwks
     /// endpoint to get the latest public keys.
     ///
-    /// If verifying the tokens fails because the keys are
-    /// invalid, or because the keys were valid but the tokens have changed their structure, then
-    /// the verifier will fallback to hitting fxa's /v1/verify endpoint to verify instead. All
-    /// other failures will be recorded as invalid credentials and will returns a generic "Unauthorized" message
-    /// to the user
+    /// Missing or invalid keys and decoding errors trigger a fallback to FxA's /v1/verify.
+    /// Only credential rejections return 401. FxA outages and timeouts return 503,
+    /// and connection failures return 500.
     async fn verify(
         &self,
         token: String,
@@ -225,6 +241,16 @@ where
         let scopes = claims.scope.split_whitespace();
         require_sync_scope(scopes)?;
         Ok(claims.into())
+    }
+}
+
+fn verify_request_error(err: reqwest::Error) -> TokenserverError {
+    if err.is_timeout() {
+        TokenserverError::oauth_timeout()
+    } else if err.is_connect() {
+        internal_err_with_ctx(err)
+    } else {
+        TokenserverError::oauth_fxa_unavailable(format!("FxA verify failed: {err}"))
     }
 }
 
@@ -546,6 +572,7 @@ mod tests {
             .await?;
         for (scope, authorized) in [
             (json!(["profile", parent]), true),
+            (json!([]), false),
             (json!([format!("profile {SYNC_SCOPE}")]), false),
             (json!([format!("profile,{SYNC_SCOPE}")]), false),
             (json!(["https:"]), false),
@@ -553,6 +580,7 @@ mod tests {
             let body = json!({"user": "uid", "client_id": "client", "scope": scope});
             let mock_verify = server
                 .mock("POST", "/v1/verify")
+                .with_header("content-type", "application/json; charset=utf-8")
                 .with_body(body.to_string())
                 .expect(1)
                 .create_async()
@@ -572,129 +600,131 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fxa_rejects_token_no_matter_the_body() -> Result<(), TokenserverError> {
+    async fn test_fxa_verify_responses() -> Result<(), TokenserverError> {
         let mut server = mockito::Server::new_async().await;
-        let body = json!({
-            "user": "fxa_id",
-            "client_id": "client_id",
-            "scope": [SYNC_SCOPE],
-            "generation": 123
-        });
-        let mock_verify = server
-            .mock("POST", "/v1/verify")
-            .with_header("content-type", "application/json")
-            .with_status(401)
-            // Even though the body is fine, if FxA returns a none-200, we automatically
-            // return a credential error
-            .with_body(body.to_string())
-            .expect(1)
-            .create_async()
-            .await;
+        mock_jwk_verifier!(Err(JWTVerifyError::DecodingError));
         let settings = Settings {
             fxa_oauth_server_url: server.url(),
             ..Settings::default()
         };
-
-        mock_jwk_verifier!(Err(JWTVerifyError::DecodingError));
-        let jwk_verifiers = vec![];
-
-        let verifier: Verifier<MockJWTVerifier> = Verifier::new(&settings, jwk_verifiers).unwrap();
-
-        let err = verifier
-            .verify(
-                "A token that we will ask FxA about".to_string(),
-                &Default::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, "invalid-credentials");
-        assert_eq!(err.http_status, 401);
-        assert_eq!(err.description, "Unauthorized");
-        mock_verify.assert_async().await;
-
+        let verifier = Verifier::new(&settings, vec![MockJWTVerifier {}])?;
+        let valid =
+            json!({"user": "uid", "client_id": "client", "scope": [SYNC_SCOPE]}).to_string();
+        let json = Some("application/json");
+        for (status, content_type, body, expected) in [
+            (401, json, valid.as_str(), 401),
+            (400, json, r#"{"error":"invalid token"}"#, 401),
+            (429, json, "{}", 401),
+            (500, json, &valid, 503),
+            (503, Some("text/html"), "unavailable", 503),
+            (302, json, &valid, 503),
+            (401, Some("text/html"), "unauthorized", 503),
+            (400, json, "{", 503),
+            (200, None, &valid, 503),
+            (200, Some("text/plain"), &valid, 503),
+            (200, json, "{", 503),
+            (200, json, r#"{"client_id":"c","scope":[]}"#, 503),
+            (200, json, r#"{"user":"u","scope":[]}"#, 503),
+            (200, json, r#"{"user":"u","client_id":"c"}"#, 503),
+            (
+                200,
+                json,
+                r#"{"user":null,"client_id":"c","scope":[]}"#,
+                503,
+            ),
+            (
+                200,
+                json,
+                r#"{"user":"u","client_id":null,"scope":[]}"#,
+                503,
+            ),
+            (
+                200,
+                json,
+                r#"{"user":"u","client_id":"c","scope":null}"#,
+                503,
+            ),
+        ] {
+            let mut mock = server.mock("POST", "/v1/verify").with_status(status);
+            if let Some(value) = content_type {
+                mock = mock.with_header("content-type", value);
+            }
+            let mock = mock.with_body(body).expect(1).create_async().await;
+            let err = verifier
+                .verify("opaque".to_owned(), &Default::default())
+                .await
+                .unwrap_err();
+            mock.assert_async().await;
+            assert_eq!(
+                err.http_status, expected,
+                "{status} {content_type:?} {body}"
+            );
+            if expected == 401 {
+                assert_eq!(err.status, "invalid-credentials");
+                assert_eq!(err.description, "Unauthorized");
+            } else {
+                assert_eq!(
+                    err.tags,
+                    Some(vec![("reason", "oauth_fxa_unavailable".to_owned())])
+                );
+            }
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_fxa_accepts_token_but_bad_body() -> Result<(), TokenserverError> {
-        let mut server = mockito::Server::new_async().await;
-        let body = json!({
-            "bad_key": "foo",
-            "scope": [SYNC_SCOPE],
-            "bad_genreation": 123
-        });
-        let mock_verify = server
-            .mock("POST", "/v1/verify")
-            .with_header("content-type", "application/json")
-            .with_status(200)
-            // Even though the body is valid json, it doesn't match our expectation so we'll error
-            // out
-            .with_body(body.to_string())
-            .expect(1)
-            .create_async()
-            .await;
+    async fn test_fxa_connection_error() -> Result<(), TokenserverError> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let settings = Settings {
-            fxa_oauth_server_url: server.url(),
+            fxa_oauth_server_url: format!("http://{}", listener.local_addr().unwrap()),
             ..Settings::default()
         };
-
-        mock_jwk_verifier!(Err(JWTVerifyError::DecodingError));
-        let jwk_verifiers = vec![];
-
-        let verifier: Verifier<MockJWTVerifier> = Verifier::new(&settings, jwk_verifiers).unwrap();
-
-        let err = verifier
-            .verify(
-                "A token that we will ask FxA about".to_string(),
-                &Default::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, "invalid-credentials");
-        assert_eq!(err.http_status, 401);
-        assert_eq!(err.description, "Unauthorized");
-        mock_verify.assert_async().await;
-
+        let verifier = Verifier::<JWTVerifierImpl>::new(&settings, vec![])?;
+        drop(listener);
+        let err = verifier.remote_verify_token("opaque").await.unwrap_err();
+        assert_eq!(err.http_status, 500, "{err:?}");
+        assert_eq!(err.status, "internal-error");
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_fxa_accepts_token_but_no_client_id() -> Result<(), TokenserverError> {
+    async fn test_fxa_timeouts() -> Result<(), TokenserverError> {
         let mut server = mockito::Server::new_async().await;
-        let body = json!({
-            "user": "fxa_id",
-            "scope": [SYNC_SCOPE],
-            "generation": 123
-        });
-        let mock_verify = server
-            .mock("POST", "/v1/verify")
-            .with_header("content-type", "application/json")
-            .with_status(200)
-            .with_body(body.to_string())
-            .expect(1)
-            .create_async()
-            .await;
         let settings = Settings {
             fxa_oauth_server_url: server.url(),
             ..Settings::default()
         };
+        let mut verifier = Verifier::<JWTVerifierImpl>::new(&settings, vec![])?;
+        verifier.http_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
 
-        mock_jwk_verifier!(Err(JWTVerifyError::DecodingError));
-        let verifier: Verifier<MockJWTVerifier> =
-            Verifier::new(&settings, vec![MockJWTVerifier {}]).unwrap();
-
-        let err = verifier
-            .verify(
-                "A token that we will ask FxA about".to_string(),
-                &Default::default(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, "invalid-credentials");
-        assert_eq!(err.http_status, 401);
-        assert_eq!(err.description, "Unauthorized");
-        mock_verify.assert_async().await;
-
+        for delay_body in [false, true] {
+            let mock = server
+                .mock("POST", "/v1/verify")
+                .with_header("content-type", "application/json");
+            let mock = if delay_body {
+                mock.with_chunked_body(|writer| {
+                    writer.write_all(b"{")?;
+                    std::thread::sleep(Duration::from_millis(500));
+                    Ok(())
+                })
+            } else {
+                mock.with_body_from_request(|_| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    vec![]
+                })
+            };
+            let mock = mock.expect(1).create_async().await;
+            let err = verifier.remote_verify_token("opaque").await.unwrap_err();
+            mock.assert_async().await;
+            assert_eq!(err.http_status, 503);
+            assert_eq!(
+                err.tags,
+                Some(vec![("reason", "oauth_verify_timeout".to_owned())])
+            );
+        }
         Ok(())
     }
 }
