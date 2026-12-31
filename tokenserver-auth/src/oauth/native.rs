@@ -1,14 +1,24 @@
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use reqwest::{Url, header::RETRY_AFTER};
+use serde::{Deserialize, Serialize};
+
+use syncserver_common::Metrics;
+use tokenserver_common::TokenserverError;
+use tokenserver_settings::Settings;
+
 use super::VerifyOutput;
 use crate::VerifyToken;
 pub use crate::crypto::JWTVerifier;
 use crate::crypto::JWTVerifyError;
-use async_trait::async_trait;
-use reqwest::Url;
-use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, time::Duration};
-use syncserver_common::Metrics;
-use tokenserver_common::TokenserverError;
-use tokenserver_settings::Settings;
 
 mod scope;
 
@@ -46,6 +56,26 @@ impl From<TokenClaims> for VerifyOutput {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum FxaError {
+    #[error("FxA requested backoff")]
+    Backoff,
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Key(#[from] JWTVerifyError),
+}
+
+impl From<FxaError> for TokenserverError {
+    fn from(err: FxaError) -> Self {
+        match err {
+            FxaError::Backoff => Self::oauth_fxa_unavailable(err.to_string()),
+            FxaError::Http(e) => verify_request_error(e),
+            FxaError::Key(e) => internal_err_with_ctx(e),
+        }
+    }
+}
+
 /// The verifier used to verify OAuth tokens.
 #[derive(Clone)]
 pub struct Verifier<J> {
@@ -53,6 +83,9 @@ pub struct Verifier<J> {
     jwks_url: Url,
     jwk_verifiers: Vec<J>,
     http_client: reqwest::Client,
+    started_at: Instant,
+    // All clones measure the deadline from the same monotonic origin. Zero means no backoff.
+    backoff_until_ns: Arc<AtomicU64>,
 }
 
 impl<J> Verifier<J>
@@ -79,7 +112,40 @@ where
             jwks_url,
             jwk_verifiers,
             http_client,
+            started_at: Instant::now(),
+            backoff_until_ns: Arc::default(),
         })
+    }
+
+    async fn send_fxa_request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, FxaError> {
+        let until = self.backoff_until_ns.load(Ordering::Relaxed);
+        if until != 0 && self.started_at.elapsed() < Duration::from_nanos(until) {
+            return Err(FxaError::Backoff);
+        }
+
+        let response = request.send().await?;
+        if !matches!(response.status().as_u16(), 429 | 500 | 503) {
+            return Ok(response);
+        }
+        let Some(seconds) = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&seconds| seconds > 0)
+        else {
+            return Ok(response);
+        };
+        let until = self.started_at.elapsed().as_nanos() + Duration::from_secs(seconds).as_nanos();
+        if let Ok(until) = u64::try_from(until) {
+            self.backoff_until_ns.fetch_max(until, Ordering::Relaxed);
+            return Err(FxaError::Backoff);
+        }
+        Ok(response)
     }
 
     async fn remote_verify_token(&self, token: &str) -> Result<VerifyOutput, TokenserverError> {
@@ -95,13 +161,11 @@ where
             scope: Vec<String>,
         }
 
-        let response = self
+        let request = self
             .http_client
             .post(self.verify_url.clone())
-            .json(&VerifyRequest { token })
-            .send()
-            .await
-            .map_err(verify_request_error)?;
+            .json(&VerifyRequest { token });
+        let response = self.send_fxa_request(request).await?;
         let status = response.status();
         if !status.is_success() && !status.is_client_error() {
             return Err(TokenserverError::oauth_fxa_unavailable(format!(
@@ -137,22 +201,18 @@ where
         Ok(response.output)
     }
 
-    async fn get_remote_jwks(&self) -> Result<Vec<J>, TokenserverError> {
+    async fn get_remote_jwks(&self) -> Result<Vec<J>, FxaError> {
         #[derive(Deserialize)]
         struct KeysResponse<K> {
             keys: Vec<K>,
         }
-        self.http_client
-            .get(self.jwks_url.clone())
-            .send()
-            .await
-            .map_err(internal_err_with_ctx)?
+        self.send_fxa_request(self.http_client.get(self.jwks_url.clone()))
+            .await?
             .json::<KeysResponse<J::Key>>()
-            .await
-            .map_err(internal_err_with_ctx)?
+            .await?
             .keys
             .into_iter()
-            .map(|key| key.try_into().map_err(internal_err_with_ctx))
+            .map(|key| key.try_into().map_err(FxaError::Key))
             .collect()
     }
 
@@ -198,6 +258,7 @@ where
     /// endpoint to get the latest public keys.
     ///
     /// Missing or invalid keys and decoding errors trigger a fallback to FxA's /v1/verify.
+    /// During FxA backoff, verification requiring either endpoint fails locally with 503.
     /// Signature, algorithm and claim validation failures return 401 locally.
     /// FxA credential rejections return 401, outages and timeouts return 503,
     /// and connection failures return 500.
@@ -212,16 +273,14 @@ where
             .map(Cow::Borrowed)
             .collect::<Vec<_>>();
         if self.jwk_verifiers.is_empty() {
-            verifiers = self
-                .get_remote_jwks()
-                .await
-                .unwrap_or_else(|e| {
+            verifiers = match self.get_remote_jwks().await {
+                Ok(keys) => keys.into_iter().map(Cow::Owned).collect(),
+                Err(e @ FxaError::Backoff) => return Err(e.into()),
+                Err(e) => {
                     tracing::warn!("Error requesting remote jwks: {}", e);
                     vec![]
-                })
-                .into_iter()
-                .map(Cow::Owned)
-                .collect();
+                }
+            };
         }
 
         let claims = match self.verify_jwt_locally(&verifiers, &token) {
@@ -727,6 +786,122 @@ mod tests {
                     Some(vec![("reason", "oauth_fxa_unavailable".to_owned())])
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_jwks_backoff_stops_fallback() -> Result<(), TokenserverError> {
+        let mut server = mockito::Server::new_async().await;
+        let jwks = server
+            .mock("GET", "/v1/jwks")
+            .with_status(503)
+            .with_header("Retry-After", "30")
+            .expect(1)
+            .create_async()
+            .await;
+        let verify = server
+            .mock("POST", "/v1/verify")
+            .expect(0)
+            .create_async()
+            .await;
+        let settings = Settings {
+            fxa_oauth_server_url: server.url(),
+            ..Settings::default()
+        };
+        let verifier = Verifier::<JWTVerifierImpl>::new(&settings, vec![])?;
+        let worker = verifier.clone();
+        for v in [&verifier, &worker] {
+            let err = v
+                .verify("opaque".into(), &Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.http_status, 503);
+        }
+        let err = worker.remote_verify_token("opaque").await.unwrap_err();
+        assert_eq!(err.http_status, 503);
+        jwks.assert_async().await;
+        verify.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_backoff_expiry_and_overlapping_responses() -> Result<(), TokenserverError> {
+        let mut server = mockito::Server::new_async().await;
+        let settings = Settings {
+            fxa_oauth_server_url: server.url(),
+            ..Settings::default()
+        };
+        let verifier = Verifier::<JWTVerifierImpl>::new(&settings, vec![])?;
+        let worker = verifier.clone();
+        let later = 60_000_000_000;
+        let mock = server
+            .mock("POST", "/v1/verify")
+            .with_status(500)
+            .with_header("Retry-After", "10")
+            .with_body_from_request(move |_| {
+                // another worker receiving a longer backoff while this POST is in flight.
+                worker.backoff_until_ns.store(later, Ordering::Relaxed);
+                vec![]
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let err = verifier.remote_verify_token("opaque").await.unwrap_err();
+        assert_eq!(err.http_status, 503);
+        assert_eq!(verifier.backoff_until_ns.load(Ordering::Relaxed), later);
+        mock.assert_async().await;
+
+        let now = u64::try_from(verifier.started_at.elapsed().as_nanos()).unwrap();
+        verifier.backoff_until_ns.store(now, Ordering::Relaxed);
+        let resumed = server
+            .mock("POST", "/v1/verify")
+            .with_status(500)
+            .with_header("Retry-After", "10")
+            .expect(1)
+            .create_async()
+            .await;
+        let start = verifier.started_at.elapsed();
+        let err = verifier.remote_verify_token("opaque").await.unwrap_err();
+        assert_eq!(err.http_status, 503);
+        resumed.assert_async().await;
+        let until = Duration::from_nanos(verifier.backoff_until_ns.load(Ordering::Relaxed));
+        assert!(until >= start + Duration::from_secs(10));
+        assert!(until <= verifier.started_at.elapsed() + Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_ignored_retry_after() -> Result<(), TokenserverError> {
+        let mut server = mockito::Server::new_async().await;
+        let settings = Settings {
+            fxa_oauth_server_url: server.url(),
+            ..Settings::default()
+        };
+        let verifier = Verifier::<JWTVerifierImpl>::new(&settings, vec![])?;
+        for (status, delay, expected) in [
+            (429, "0", 401),
+            (429, "-1", 401),
+            (429, "+5", 401),
+            (429, "Wed, 21 Oct 2037 07:28:00 GMT", 401),
+            (429, "18446744074", 401),
+            (429, "18446744073709551615", 401),
+            (502, "30", 503),
+            (401, "30", 401),
+        ] {
+            let mock = server
+                .mock("POST", "/v1/verify")
+                .with_status(status)
+                .with_header("content-type", "application/json")
+                .with_header("Retry-After", delay)
+                .with_body("{}")
+                .expect(1)
+                .create_async()
+                .await;
+            let err = verifier.remote_verify_token("opaque").await.unwrap_err();
+            assert_eq!(err.http_status, expected, "{status} {delay}");
+            assert_eq!(verifier.backoff_until_ns.load(Ordering::Relaxed), 0);
+            mock.assert_async().await;
         }
         Ok(())
     }
