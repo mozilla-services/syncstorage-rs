@@ -66,6 +66,10 @@ where
             .join("v1/jwks")
             .map_err(|_| TokenserverError::internal_error())?;
         let http_client = reqwest::Client::builder()
+            .user_agent(concat!(
+                "Mozilla-Sync-Tokenserver/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .timeout(Duration::from_secs(settings.fxa_oauth_request_timeout))
             .use_rustls_tls()
             .build()
@@ -285,8 +289,10 @@ mod tests {
     #[tokio::test]
     async fn test_no_keys_in_verifier_fallsback_to_fxa() -> Result<(), TokenserverError> {
         let mut server = mockito::Server::new_async().await;
+        let user_agent = concat!("Mozilla-Sync-Tokenserver/", env!("CARGO_PKG_VERSION"));
         let mock_jwks = server
             .mock("GET", "/v1/jwks")
+            .match_header("user-agent", user_agent)
             .with_status(500)
             .expect(1)
             .create_async()
@@ -300,6 +306,7 @@ mod tests {
         });
         let mock_verify = server
             .mock("POST", "/v1/verify")
+            .match_header("user-agent", user_agent)
             .with_header("content-type", "application/json")
             .with_status(200)
             .with_body(body.to_string())
