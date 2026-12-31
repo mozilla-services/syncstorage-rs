@@ -1,10 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, errors::ErrorKind, jwk::Jwk};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use sha2::Sha256;
 use tokenserver_common::TokenserverError;
 
@@ -160,15 +162,66 @@ pub struct JWTVerifierImpl {
     validation: Validation,
 }
 
+fn validate_oauth_claims(claims: &Value) -> Result<(), JWTVerifyError> {
+    let exp = claims.get("exp").ok_or(JWTVerifyError::TrustError)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| JWTVerifyError::DecodingError)?
+        .as_secs() as i64;
+    if let Some(iat) = claims.get("iat")
+        && iat.as_i64().ok_or(JWTVerifyError::TrustError)? > now
+    {
+        return Err(JWTVerifyError::TrustError);
+    }
+    if let Some(nbf) = claims.get("nbf")
+        && nbf.as_i64().ok_or(JWTVerifyError::DecodingError)? > now
+    {
+        return Err(JWTVerifyError::TrustError);
+    }
+    if exp.as_i64().ok_or(JWTVerifyError::DecodingError)? <= now {
+        return Err(JWTVerifyError::ExpiredSignature);
+    }
+    if ["sub", "jti"]
+        .iter()
+        .any(|key| claims.get(key).is_some_and(|v| !v.is_string()))
+    {
+        return Err(JWTVerifyError::TrustError);
+    }
+    Ok(())
+}
+
+fn oauth_json_error(token: &str) -> JWTVerifyError {
+    let invalid_header = jsonwebtoken::decode_header(token).is_err();
+    let part = token
+        .split('.')
+        .nth(if invalid_header { 0 } else { 1 })
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    match part {
+        Some(Value::Object(_)) if invalid_header => JWTVerifyError::TrustError,
+        Some(claims) if !invalid_header => validate_oauth_claims(&claims)
+            .err()
+            .unwrap_or(JWTVerifyError::DecodingError),
+        _ => JWTVerifyError::DecodingError,
+    }
+}
+
 impl JWTVerifier for JWTVerifierImpl {
     type Key = Jwk;
 
     fn verify<T: DeserializeOwned>(&self, token: &str) -> Result<T, JWTVerifyError> {
-        let token_data = jsonwebtoken::decode::<T>(token, &self.key, &self.validation)?;
-        match normalized_typ(&token_data.header).as_deref() {
-            Some("application/at+jwt") => Ok(token_data.claims),
-            _ => Err(JWTVerifyError::TrustError),
+        let token_data = jsonwebtoken::decode::<Value>(token, &self.key, &self.validation)
+            .map_err(|err| match err.kind() {
+                ErrorKind::InvalidAlgorithm => JWTVerifyError::TrustError,
+                ErrorKind::Json(_) => oauth_json_error(token),
+                _ => err.into(),
+            })?;
+        let claims = token_data.claims;
+        validate_oauth_claims(&claims)?;
+        if normalized_typ(&token_data.header).as_deref() != Some("application/at+jwt") {
+            return Err(JWTVerifyError::TrustError);
         }
+        serde_json::from_value(claims).map_err(|_| JWTVerifyError::TrustError)
     }
 }
 
@@ -177,6 +230,9 @@ impl TryFrom<Jwk> for JWTVerifierImpl {
     fn try_from(value: Jwk) -> Result<Self, Self::Error> {
         let decoding_key = DecodingKey::from_jwk(&value).map_err(|_| JWTVerifyError::InvalidKey)?;
         let mut validation = Validation::new(Algorithm::RS256);
+        // validate_oauth_claims distinguishes missing exp (401) from malformed exp (FxA fallback).
+        validation.required_spec_claims.remove("exp");
+        validation.validate_exp = false;
         // The FxA OAuth ecosystem currently doesn't make good use of aud, and
         // instead relies on scope for restricting which services can accept
         // which tokens. So there's no value in checking it here, and in fact if

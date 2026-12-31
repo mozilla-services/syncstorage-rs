@@ -198,7 +198,8 @@ where
     /// endpoint to get the latest public keys.
     ///
     /// Missing or invalid keys and decoding errors trigger a fallback to FxA's /v1/verify.
-    /// Only credential rejections return 401. FxA outages and timeouts return 503,
+    /// Signature, algorithm and claim validation failures return 401 locally.
+    /// FxA credential rejections return 401, outages and timeouts return 503,
     /// and connection failures return 500.
     async fn verify(
         &self,
@@ -271,7 +272,10 @@ fn internal_err_with_ctx<E: std::fmt::Display>(err: E) -> TokenserverError {
 #[cfg(test)]
 mod tests {
     use crate::crypto::{JWTVerifierImpl, JWTVerifyError};
+    use crate::test_utils::{TEST_PRIVATE_KEY_PEM, test_jwk};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
     #[derive(Deserialize)]
@@ -344,33 +348,82 @@ mod tests {
         Ok(())
     }
 
+    fn access_token(alg: Algorithm, claims: serde_json::Value) -> String {
+        let mut header = Header::new(alg);
+        header.typ = Some("at+JWT".to_owned());
+        let mut payload = json!({"sub": "fxa_id", "client_id": "client_id", "scope": SYNC_SCOPE});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(claims.as_object().unwrap().clone());
+        let key = EncodingKey::from_rsa_pem(TEST_PRIVATE_KEY_PEM).unwrap();
+        encode(&header, &payload, &key).unwrap()
+    }
+
     #[tokio::test]
-    async fn test_expired_signature_fails() -> Result<(), TokenserverError> {
+    async fn test_local_jwt_validation() -> Result<(), TokenserverError> {
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("POST", "/v1/verify")
             .expect(0)
             .create_async()
             .await;
-        mock_jwk_verifier!(Err(JWTVerifyError::InvalidSignature));
-
-        let jwk_verifiers = vec![MockJWTVerifier {}];
         let settings = Settings {
             fxa_oauth_server_url: server.url(),
             ..Settings::default()
         };
+        let verifier = Verifier::new(
+            &settings,
+            vec![JWTVerifierImpl::try_from(test_jwk()).unwrap()],
+        )?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for claims in [
+            json!({"exp": now + 30}),
+            json!({"iat": now, "nbf": now, "exp": now + 30, "aud": "ignored"}),
+        ] {
+            let token = access_token(Algorithm::RS256, claims);
+            let output = verifier.verify(token, &Default::default()).await?;
+            assert_eq!(output.fxa_uid, "fxa_id");
+        }
 
-        let verifier: Verifier<MockJWTVerifier> = Verifier::new(&settings, jwk_verifiers)?;
-
+        for (alg, claims) in [
+            (Algorithm::RS256, json!({})),
+            (Algorithm::RS256, json!({"nbf": "bad"})),
+            (Algorithm::RS256, json!({"exp": now - 1})),
+            (Algorithm::RS256, json!({"exp": now})),
+            (Algorithm::RS256, json!({"exp": now + 60, "nbf": now + 30})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": now + 30})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": "bad"})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": "123"})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": 123.45})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": true})),
+            (Algorithm::RS256, json!({"exp": now + 60, "iat": null})),
+            (Algorithm::RS256, json!({"nbf": now + 30, "exp": "bad"})),
+            (Algorithm::RS256, json!({"exp": now + 60, "sub": 42})),
+            (Algorithm::RS256, json!({"exp": now + 60, "sub": []})),
+            (Algorithm::RS256, json!({"exp": now + 60, "sub": {}})),
+            (Algorithm::RS256, json!({"exp": now + 60, "jti": 42})),
+            (Algorithm::RS384, json!({"exp": now + 60})),
+        ] {
+            let token = access_token(alg, claims);
+            let err = verifier
+                .verify(token, &Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, "invalid-credentials");
+            assert_eq!(err.http_status, 401);
+            assert_eq!(err.description, "Unauthorized");
+        }
+        // A JSON object with no alg is an algorithm error.
         let err = verifier
-            .verify("An expired token".to_string(), &Default::default())
+            .verify("e30.e30.".into(), &Default::default())
             .await
             .unwrap_err();
-        // We also make sure we didn't try to hit the server
-        mock.assert_async().await;
-        assert_eq!(err.status, "invalid-credentials");
         assert_eq!(err.http_status, 401);
-        assert_eq!(err.description, "Unauthorized");
+        mock.assert_async().await;
 
         Ok(())
     }
@@ -471,6 +524,16 @@ mod tests {
     #[tokio::test]
     async fn test_verifier_fallsback_if_decode_error() -> Result<(), TokenserverError> {
         let mut server = mockito::Server::new_async().await;
+        let tokens = [
+            "opaque token".to_owned(),
+            "W10.e30.".to_owned(),
+            access_token(Algorithm::RS256, json!({"exp": i64::MAX, "nbf": "bad"})),
+            access_token(Algorithm::RS256, json!({"exp": i64::MAX, "nbf": "123"})),
+            access_token(Algorithm::RS256, json!({"exp": 123.45})),
+            access_token(Algorithm::RS256, json!({"exp": null})),
+            access_token(Algorithm::RS256, json!({"exp": i64::MAX, "nbf": [2]})),
+            access_token(Algorithm::RS256, json!({"exp": {"invalid": 1}})),
+        ];
         let body = json!({
             "user": "fxa_id",
             "client_id": "client_id",
@@ -482,29 +545,25 @@ mod tests {
             .with_header("content-type", "application/json")
             .with_status(200)
             .with_body(body.to_string())
-            .expect(1)
+            .expect(tokens.len())
             .create_async()
             .await;
 
-        mock_jwk_verifier!(Err(JWTVerifyError::DecodingError));
-
-        let jwk_verifiers = vec![MockJWTVerifier {}];
         let settings = Settings {
             fxa_oauth_server_url: server.url(),
             ..Settings::default()
         };
-        let verifier: Verifier<MockJWTVerifier> = Verifier::new(&settings, jwk_verifiers).unwrap();
-
-        let res = verifier
-            .verify(
-                "invalid token that can't be decoded".to_string(),
-                &Default::default(),
-            )
-            .await?;
-        assert_eq!(res.fxa_uid, "fxa_id");
-        assert_eq!(res.client_id, "client_id");
-        assert_eq!(res.generation.unwrap(), 123);
-        mock_verify.assert_async().await; // We would have have hit the server
+        let verifier = Verifier::new(
+            &settings,
+            vec![JWTVerifierImpl::try_from(test_jwk()).unwrap()],
+        )?;
+        for token in tokens {
+            let res = verifier.verify(token, &Default::default()).await?;
+            assert_eq!(res.fxa_uid, "fxa_id");
+            assert_eq!(res.client_id, "client_id");
+            assert_eq!(res.generation, Some(123));
+        }
+        mock_verify.assert_async().await;
         Ok(())
     }
 
