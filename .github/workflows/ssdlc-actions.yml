@@ -12,4 +12,4 @@ jobs:
   code-security-analysis:
     permissions:
       security-events: write # required for uploading code scanning alerts
-    uses: mozilla/ssdlc-actions/.github/workflows/code-security-analysis-public-repo.yml@5e1ea380f75b02891de776dcc00e74ad7cfeca9c # v1.3
+    uses: mozilla/ssdlc-actions/.github/workflows/code-security-analysis-public-repo.yml@6b054c77d84f18fe235251d4cbf00342eb215af0 # v1.7
