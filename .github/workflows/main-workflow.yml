@@ -426,7 +426,7 @@ jobs:
         run: make run_tokenserver_unit_tests TOKENSERVER_TEST_BACKEND=postgres
 
       - name: Publish Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: Postgres Unit Tests
@@ -444,13 +444,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload JUnit results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -460,7 +460,7 @@ jobs:
 
       - name: Upload coverage results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/coverage
@@ -558,7 +558,7 @@ jobs:
           CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: Postgres E2E Tests
@@ -576,13 +576,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload e2e test results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -733,7 +733,7 @@ jobs:
         run: make run_tokenserver_unit_tests TOKENSERVER_TEST_BACKEND=mysql
 
       - name: Publish Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: MySQL Unit Tests
@@ -751,13 +751,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload JUnit results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -767,7 +767,7 @@ jobs:
 
       - name: Upload coverage results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/coverage
@@ -866,7 +866,7 @@ jobs:
           CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: MySQL E2E Tests
@@ -884,13 +884,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload e2e test results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -1062,7 +1062,7 @@ jobs:
         run: make spanner_test_with_coverage
 
       - name: Publish Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: Spanner Unit Tests
@@ -1080,13 +1080,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload JUnit results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -1096,7 +1096,7 @@ jobs:
 
       - name: Upload coverage results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/coverage
@@ -1195,7 +1195,7 @@ jobs:
           CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: Spanner E2E Tests
@@ -1213,13 +1213,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload e2e test results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit
@@ -1267,7 +1267,7 @@ jobs:
           CI_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
 
       - name: Publish E2E Test Report
-        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a
+        uses: dorny/test-reporter@41e9d36e4ae3c9f77b2f050642c46188749d76a1
         if: always()
         with:
           name: Reconciliation E2E Tests
@@ -1285,13 +1285,13 @@ jobs:
       # Upload to GCS on master
       - name: Authenticate to Google Cloud
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
         with:
           credentials_json: ${{ secrets.ETE_GCLOUD_SERVICE_KEY }}
 
       - name: Upload e2e test results to GCS
         if: github.ref == 'refs/heads/master'
-        uses: google-github-actions/upload-cloud-storage@6397bd7208e18d13ba2619ee21b9873edc94427a # v3.0.0
+        uses: google-github-actions/upload-cloud-storage@7098b6aca19d2b43620ba38a5c29b610ac159702 # v4.0.0
         with:
           path: workflow/test-results
           destination: ecosystem-test-eng-metrics/syncstorage-rs/junit

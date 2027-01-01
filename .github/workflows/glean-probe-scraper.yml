@@ -17,4 +17,4 @@ jobs:
     permissions:
       contents: read
       checks: write
-    uses: mozilla/probe-scraper/.github/workflows/glean.yaml@df34c8f66d7ab416a924247d386f10b4600bc53a # v1.0
+    uses: mozilla/probe-scraper/.github/workflows/glean.yaml@dbd277f2adfcb9457606f2e9be87f98925f30b66 # v1.0
