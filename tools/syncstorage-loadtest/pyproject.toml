@@ -19,7 +19,7 @@ dependencies = [
     "aiodogstatsd>=0.16.0,<0.17.0",
     "PyFxA>=0.8.2",
     "PyJWT>=2.15.0",
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 
 [project.optional-dependencies]
